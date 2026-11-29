@@ -1,9 +1,7 @@
 import { prisma } from '../../config/db';
 import { resolveAllowedClickTarget, normalizeHttpUrl } from '../../utils/click-target';
 import { signValue, verifySignedValue } from '../../utils/crypto';
-
-let cachedTunnelUrl: string | null = null;
-let lastTunnelCheck = 0;
+import { validatePublicHttpsBaseUrl } from '../../utils/public-url';
 
 export type ClickResolution = { url: string; mode: 'redirect' | 'confirm' } | null;
 
@@ -45,14 +43,33 @@ export class TrackingService {
     return { url: normalized, mode: 'confirm' };
   }
 
-  /** Signed one-click unsubscribe link, footer and RFC 8058 headers for a lead. */
-  static async getUnsubscribeInfo(leadId: string): Promise<{
-    url: string;
+  /**
+   * Unsubscribe footer + headers for a lead.
+   * - With a valid public HTTPS PUBLIC_BACKEND_URL: signed one-click link (RFC 8058 headers).
+   * - Otherwise: mailto: List-Unsubscribe to the sender + "reply unsubscribe" instructions
+   *   (no unreachable localhost / private / http URL is ever put into an email).
+   */
+  static async getUnsubscribeInfo(
+    leadId: string,
+    fromEmail?: string
+  ): Promise<{
+    url: string | null;
     html: string;
     text: string;
     headers: Record<string, string>;
   }> {
-    const baseUrl = await this.getPublicBaseUrl();
+    const baseUrl = this.getEmailTrackingBaseUrl();
+    if (!baseUrl) {
+      const mailto = fromEmail
+        ? `mailto:${fromEmail}?subject=${encodeURIComponent('unsubscribe')}`
+        : null;
+      return {
+        url: null,
+        html: `<p style="margin-top:24px;font-size:12px;color:#888888;">If you'd prefer not to receive these emails, reply with "unsubscribe" and you won't be contacted again.</p>`,
+        text: `\n\n--\nIf you'd prefer not to receive these emails, reply with "unsubscribe".`,
+        headers: mailto ? { 'List-Unsubscribe': `<${mailto}>` } : {},
+      };
+    }
     const url = `${baseUrl}/api/tracking/unsubscribe/${encodeURIComponent(leadId)}?sig=${signValue(
       unsubscribeSigPayload(leadId)
     )}`;
@@ -90,53 +107,53 @@ export class TrackingService {
   }
 
   /**
-   * Resolve public base URL for tracking pixels (e.g. ngrok tunnel or configured env)
+   * Base URL for links embedded in outgoing emails, or null when tracking must be off.
+   * Only a valid PUBLIC HTTPS PUBLIC_BACKEND_URL qualifies — never localhost, private IPs,
+   * plain HTTP or an auto-detected tunnel.
    */
-  static async getPublicBaseUrl(): Promise<string> {
-    if (process.env.PUBLIC_BACKEND_URL) {
-      return process.env.PUBLIC_BACKEND_URL.replace(/\/+$/, '');
-    }
-    if (process.env.APP_URL) {
-      return process.env.APP_URL.replace(/\/+$/, '');
-    }
+  static getEmailTrackingBaseUrl(): string | null {
+    const result = validatePublicHttpsBaseUrl(process.env.PUBLIC_BACKEND_URL);
+    return result.ok ? result.url : null;
+  }
 
-    const now = Date.now();
-    if (cachedTunnelUrl && now - lastTunnelCheck < 60000) {
-      return cachedTunnelUrl;
-    }
+  /** Human-readable tracking status (used for the startup warning and the UI notice). */
+  static getEmailTrackingStatus(): { enabled: boolean; reason: string | null } {
+    const result = validatePublicHttpsBaseUrl(process.env.PUBLIC_BACKEND_URL);
+    return result.ok ? { enabled: true, reason: null } : { enabled: false, reason: result.reason };
+  }
 
-    // Try auto-detecting active ngrok tunnel
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 600);
-      const res = await fetch('http://127.0.0.1:4040/api/tunnels', {
-        signal: controller.signal,
-      });
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = (await res.json()) as {
-          tunnels?: Array<{ public_url: string; proto: string }>;
-        };
-        const httpsTunnel = data.tunnels?.find(
-          (t) => t.proto === 'https' || t.public_url.startsWith('https://')
-        );
-        if (httpsTunnel) {
-          cachedTunnelUrl = httpsTunnel.public_url.replace(/\/+$/, '');
-          lastTunnelCheck = now;
-          return cachedTunnelUrl;
-        }
-      }
-    } catch {
-      // ngrok not reachable or timed out
-    }
-
-    const port = process.env.PORT || 3001;
-    return `http://localhost:${port}`;
+  /**
+   * Single place that prepares an outgoing email body (campaign + one-to-one paths):
+   * tracked links, pixel and HTTPS unsubscribe when a public URL is configured; otherwise the
+   * original HTML untouched, no pixel, and the mailto: unsubscribe fallback.
+   */
+  static async decorateOutgoingEmail(opts: {
+    html: string;
+    text: string;
+    logId: string;
+    leadId: string;
+    fromEmail: string;
+  }): Promise<{
+    html: string;
+    text: string;
+    headers: Record<string, string>;
+    trackingEnabled: boolean;
+  }> {
+    const trackingEnabled = this.getEmailTrackingBaseUrl() !== null;
+    const body = trackingEnabled ? await this.wrapLinksInHtml(opts.html, opts.logId) : opts.html;
+    const pixel = trackingEnabled ? await this.getTrackingPixelHtml(opts.logId) : '';
+    const unsubscribe = await this.getUnsubscribeInfo(opts.leadId, opts.fromEmail);
+    return {
+      html: `${body}${unsubscribe.html}${pixel ? `<br/><br/>${pixel}` : ''}`,
+      text: `${opts.text}${unsubscribe.text}`,
+      headers: unsubscribe.headers,
+      trackingEnabled,
+    };
   }
 
   static async getTrackingPixelHtml(logId: string): Promise<string> {
-    const baseUrl = await this.getPublicBaseUrl();
+    const baseUrl = this.getEmailTrackingBaseUrl();
+    if (!baseUrl) return '';
     const isNgrok = baseUrl.includes('ngrok');
     const queryParam = isNgrok ? '?ngrok-skip-browser-warning=true' : '';
     const trackingUrl = `${baseUrl}/api/tracking/open/${logId}.png${queryParam}`;
@@ -182,7 +199,8 @@ export class TrackingService {
    * Wrap any links in the HTML body with smart tracking redirect URLs
    */
   static async wrapLinksInHtml(html: string, logId: string): Promise<string> {
-    const baseUrl = await this.getPublicBaseUrl();
+    const baseUrl = this.getEmailTrackingBaseUrl();
+    if (!baseUrl) return html; // links preserved exactly
     const isNgrok = baseUrl.includes('ngrok');
     const bypassParam = isNgrok ? '&ngrok-skip-browser-warning=true' : '';
 

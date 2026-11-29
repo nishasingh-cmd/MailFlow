@@ -96,15 +96,15 @@ export function CompletionSummaryModal({
             <p className="text-xs text-[var(--content-secondary)] mt-0.5">
               {isMultiChannel
                 ? hasErrors
-                  ? `${summary.sent} of ${summary.total} multi-channel dispatches delivered (${emailSent} emails, ${waSent} WhatsApp messages), ${summary.failed} failed.`
-                  : `All ${summary.total} dispatches delivered successfully across Email & WhatsApp (${emailSent} emails + ${waSent} WhatsApp messages)!`
+                  ? `${summary.sent} of ${summary.total} multi-channel dispatches sent (${emailSent} emails, ${waSent} WhatsApp messages), ${summary.failed} failed.`
+                  : `All ${summary.total} dispatches sent across Email & WhatsApp (${emailSent} emails + ${waSent} WhatsApp messages)!`
                 : isWhatsapp
                   ? hasErrors
                     ? `${summary.sent} of ${summary.total} WhatsApp messages delivered successfully, ${summary.failed} failed.`
                     : `All ${summary.total} WhatsApp messages delivered successfully via Meta Cloud API!`
                   : hasErrors
-                    ? `${summary.sent} of ${summary.total} emails delivered successfully, ${summary.failed} failed.`
-                    : `All ${summary.total} emails delivered successfully!`}
+                    ? `${summary.sent} of ${summary.total} emails sent (accepted by your mail server), ${summary.failed} failed.`
+                    : `All ${summary.total} emails sent — accepted by your mail server. Inbox delivery isn't confirmed by SMTP.`}
             </p>
           </div>
         </div>
@@ -130,7 +130,7 @@ export function CompletionSummaryModal({
                 {emailFailed > 0 ? (
                   <span className="text-2xs text-red-400 block mt-0.5">{emailFailed} failed</span>
                 ) : (
-                  <span className="text-2xs text-blue-400/70 block mt-0.5">Delivered</span>
+                  <span className="text-2xs text-blue-400/70 block mt-0.5">Accepted by SMTP</span>
                 )}
               </div>
               <div className="rounded-lg border border-brand-500/20 bg-brand-500/10 p-3 text-center">

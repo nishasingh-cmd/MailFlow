@@ -1,6 +1,7 @@
 import nodemailer from 'nodemailer';
 import { SaveSmtpInput, TestSmtpInput } from './smtp.validation';
 import { encryptText, decryptText } from '../../utils/crypto';
+import { normalizeSmtpPassword, isSmtpAuthError, SMTP_AUTH_FAILED_MESSAGE } from './smtp-errors';
 
 import { prisma } from '../../config/db';
 
@@ -40,9 +41,11 @@ export class SmtpService {
 
     let encryptedPassword = existing?.password || '';
 
-    // If new password provided (not empty and not masked), encrypt it
+    // If new password provided (not empty and not masked), normalize + encrypt it.
+    // (Gmail App Passwords are shown with spaces; the real password has none.)
+    // An already-stored password is never rewritten here.
     if (input.password && input.password !== '••••••••') {
-      encryptedPassword = encryptText(input.password);
+      encryptedPassword = encryptText(normalizeSmtpPassword(input.host, input.password));
     }
 
     if (!encryptedPassword) {
@@ -105,7 +108,9 @@ export class SmtpService {
    * Test SMTP credentials without saving
    */
   static async testConnection(userId: string, input: TestSmtpInput) {
-    let passwordToUse = input.password;
+    let passwordToUse = input.password
+      ? normalizeSmtpPassword(input.host, input.password)
+      : input.password;
 
     // If password is masked or empty, try fetching existing saved password
     if (!passwordToUse || passwordToUse === '••••••••') {
@@ -162,17 +167,15 @@ export class SmtpService {
       await transporter.verify();
       return true;
     } catch (error: unknown) {
-      const err = error as { message?: string; code?: string };
-      console.error('[SmtpService] SMTP Verify Error:', err);
-      if (err.code === 'EAUTH') {
-        if (opts.host.includes('gmail')) {
-          throw new Error(
-            'Gmail SMTP Authentication failed. Google requires a 16-character App Password (not your normal Google account password). Please generate an App Password in your Google Account (Security -> 2-Step Verification -> App Passwords).'
-          );
-        }
-        throw new Error(
-          'SMTP Authentication failed. Please check your username/email and password or App Password.'
-        );
+      const err = error as { message?: string; code?: string; responseCode?: number };
+      // Log only safe fields (never the transport options / credentials).
+      console.error(
+        `[SmtpService] SMTP verify failed: ${err.code || 'ERROR'}${
+          err.responseCode ? ` ${err.responseCode}` : ''
+        } ${String(err.message || '').split('\n')[0]}`
+      );
+      if (isSmtpAuthError(err)) {
+        throw new Error(SMTP_AUTH_FAILED_MESSAGE);
       }
       if (err.code === 'ESOCKET' || err.code === 'ETIMEDOUT') {
         throw new Error(

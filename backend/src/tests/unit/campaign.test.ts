@@ -203,7 +203,7 @@ test('whatsapp enqueue: resume after sends does not message the same leads again
 });
 
 // ─── Email delivery worker ────────────────────────────────────────────────────
-function setupWorker(sendMail: () => Promise<{ messageId: string }>) {
+function setupWorker(sendMail: () => Promise<Record<string, unknown>>) {
   db.campaigns = [{ id: 'camp1', userId: 'u1', sendingSpeed: 'NORMAL', status: 'SENDING' }];
   db.emailQueue = [
     {
@@ -243,7 +243,12 @@ test('email worker: failed send leaves no phantom SENT log and schedules a retry
 });
 
 test('email worker: successful send records exactly one SENT log', async () => {
-  setupWorker(async () => ({ messageId: '<m1@x>' }));
+  setupWorker(async () => ({
+    messageId: '<m1@x>',
+    accepted: ['a@x.com'],
+    rejected: [],
+    response: '250 2.0.0 OK',
+  }));
   await DeliveryWorker.processQueueBatch();
   assert.equal(db.emailLogs.length, 1);
   assert.equal(db.emailLogs[0].status, 'SENT');

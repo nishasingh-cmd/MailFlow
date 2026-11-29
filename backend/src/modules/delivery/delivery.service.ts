@@ -2,6 +2,11 @@ import { CampaignStatus, QueueJobStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../config/db';
 import { personalizeText } from '../../utils/personalization';
 import { SmtpService } from '../smtp/smtp.service';
+import {
+  toUserFacingSmtpError,
+  assertSmtpAccepted,
+  smtpResponseSummary,
+} from '../smtp/smtp-errors';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { WhatsappGeneratorService } from '../whatsapp/whatsapp-generator.service';
 import { WhatsappProviderFactory, WhatsappNotConnectedError } from '../whatsapp/whatsapp-provider';
@@ -695,21 +700,29 @@ export class DeliveryService {
     });
 
     try {
-      // Wrap any URLs/links with smart click tracking redirect
-      const rawHtml = input.body.replace(/\n/g, '<br />');
-      const htmlWithTrackedLinks = await TrackingService.wrapLinksInHtml(rawHtml, log.id);
-      const trackingPixel = await TrackingService.getTrackingPixelHtml(log.id);
-      const unsubscribe = await TrackingService.getUnsubscribeInfo(lead.id);
-      const emailHtml = `${htmlWithTrackedLinks}${unsubscribe.html}<br/><br/>${trackingPixel}`;
+      // Tracking + HTTPS unsubscribe only with a valid public HTTPS PUBLIC_BACKEND_URL;
+      // otherwise original links, no pixel, mailto: unsubscribe.
+      const email = await TrackingService.decorateOutgoingEmail({
+        html: input.body.replace(/\n/g, '<br />'),
+        text: input.body,
+        logId: log.id,
+        leadId: lead.id,
+        fromEmail,
+      });
 
       const info = await transporter.sendMail({
         from: `"${fromName}" <${fromEmail}>`,
         to: lead.email,
         subject: input.subject,
-        html: emailHtml,
-        text: `${input.body}${unsubscribe.text}`,
-        headers: unsubscribe.headers,
+        html: email.html,
+        text: email.text,
+        headers: email.headers,
       });
+      // Success = the SMTP server accepted the recipient (not confirmed inbox delivery).
+      assertSmtpAccepted(info);
+      console.log(
+        `[DeliveryService] One-to-one email accepted by SMTP server (${smtpResponseSummary(info) || 'no reply code'})`
+      );
 
       const messageId = info?.messageId || null;
 
@@ -718,7 +731,12 @@ export class DeliveryService {
           where: { id: log.id },
           data: { status: 'SENT', messageId, sentAt: new Date() },
         })
-        .catch(() => {});
+        .catch((e) =>
+          console.error(
+            '[DeliveryService] Sent, but log status update failed:',
+            (e as Error).message
+          )
+        );
 
       // Update lead status to CONTACTED
       await prisma.lead
@@ -735,13 +753,13 @@ export class DeliveryService {
 
       return {
         success: true,
-        message: `Email sent successfully to ${lead.email}!`,
+        message: `Email sent to ${lead.email} — accepted by your mail server. Inbox delivery isn't confirmed by SMTP.`,
         recipientEmail: lead.email,
         sentAt: sentTime,
       };
     } catch (error: unknown) {
-      const err = error as { message?: string };
-      const errorMessage = err.message || 'Email delivery failed';
+      // Auth failures (SMTP 535) get a clear, actionable message instead of the raw provider text.
+      const errorMessage = toUserFacingSmtpError(error);
 
       // Update log to FAILED
       await prisma.emailLog
@@ -785,10 +803,10 @@ export class DeliveryService {
       ]);
 
     const totalFailed = failedLogs + failedQueue;
-    const deliveredCount = totalSent;
     const totalAttempted = totalSent + totalFailed;
+    // "Sent" = accepted by the SMTP server. Plain SMTP gives no delivery confirmation, so
+    // delivered / deliveryRate are reported as unknown (null) instead of being assumed.
     const successRate = totalAttempted > 0 ? Math.round((totalSent / totalAttempted) * 100) : 100;
-    const deliveryRate = totalSent > 0 ? 100 : 0;
     const openRate = totalSent > 0 ? Math.round((openedCount / totalSent) * 100) : 0;
 
     let provider = 'NOT_CONFIGURED';
@@ -798,13 +816,17 @@ export class DeliveryService {
 
     return {
       totalSent,
-      delivered: deliveredCount,
+      accepted: totalSent,
+      delivered: null,
+      deliveryTracking: 'UNAVAILABLE' as const,
       opened: openedCount,
       pending: pendingQueue,
       failed: totalFailed,
       successRate,
-      deliveryRate,
+      deliveryRate: null,
       openRate,
+      // Open/click tracking only works with a valid public HTTPS PUBLIC_BACKEND_URL.
+      trackingEnabled: TrackingService.getEmailTrackingStatus().enabled,
       provider,
     };
   }

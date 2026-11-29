@@ -50,7 +50,7 @@ function ErrorDiagnosticsCell({ errorMessage }: { errorMessage?: string | null }
 const STATUS_OPTIONS = [
   { value: 'ALL', label: 'All Statuses' },
   { value: 'OPENED', label: 'Opened (Seen)' },
-  { value: 'SENT', label: 'Delivered (Unopened)' },
+  { value: 'SENT', label: 'Sent (accepted, not opened)' },
   { value: 'FAILED', label: 'Failed' },
 ];
 
@@ -219,6 +219,19 @@ export default function EmailOutreachPage() {
         </Link>
       </div>
 
+      {/* Tracking notice: links/pixels must point to a public HTTPS URL recipients can reach */}
+      {stats.trackingEnabled === false && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-[var(--content-secondary)]">
+          <p className="font-semibold text-amber-500">Open &amp; click tracking is off</p>
+          <p className="mt-0.5">
+            No public HTTPS backend URL is configured, so emails are sent with their original links,
+            no tracking pixel, and a reply-to-unsubscribe footer. Open and click counts will not
+            update. To enable tracking, set <code>PUBLIC_BACKEND_URL</code> to a public{' '}
+            <code>https://</code> address and restart the backend.
+          </p>
+        </div>
+      )}
+
       {/* Metric Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         <div className="rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-4 shadow-elevation-1">
@@ -227,12 +240,17 @@ export default function EmailOutreachPage() {
         </div>
 
         <div className="rounded-xl border border-[var(--surface-border)] bg-[var(--surface-card)] p-4 shadow-elevation-1">
-          <p className="text-2xs uppercase font-bold text-[#5271ff] tracking-wider">Delivered</p>
-          <p className="text-xl font-bold text-[#5271ff] mt-1">
-            {stats.delivered || stats.totalSent}
+          <p className="text-2xs uppercase font-bold text-[#5271ff] tracking-wider">
+            Accepted by SMTP
           </p>
-          <p className="text-2xs text-[var(--content-tertiary)] mt-0.5">
-            {stats.deliveryRate || (stats.totalSent > 0 ? 100 : 0)}% Rate
+          <p className="text-xl font-bold text-[#5271ff] mt-1">
+            {stats.accepted ?? stats.totalSent}
+          </p>
+          <p
+            className="text-2xs text-[var(--content-tertiary)] mt-0.5"
+            title="Your mail server accepted these emails. SMTP does not report inbox delivery, spam placement or later bounces."
+          >
+            {stats.delivered == null ? 'Delivery not confirmed' : `${stats.delivered} delivered`}
           </p>
         </div>
 
@@ -458,16 +476,22 @@ export default function EmailOutreachPage() {
                   </thead>
                   <tbody className="divide-y divide-[var(--surface-border)]">
                     {logs.map((log) => {
+                      // Accurate status semantics: "SENT" only means the SMTP server accepted
+                      // the email; plain SMTP never confirms inbox delivery, so we never say
+                      // "Delivered". Unknown statuses are shown as-is, never as success.
                       const isOpened = log.status === 'OPENED';
                       let statusVariant: 'success' | 'info' | 'error' | 'brand' = 'brand';
-                      let statusLabel = 'DELIVERED';
+                      let statusLabel = String(log.status || 'UNKNOWN');
 
                       if (isOpened) {
                         statusVariant = 'success';
                         statusLabel = 'OPENED';
                       } else if (log.status === 'SENT') {
                         statusVariant = 'info';
-                        statusLabel = 'DELIVERED';
+                        statusLabel = 'SENT (ACCEPTED)';
+                      } else if (log.status === 'SENDING') {
+                        statusVariant = 'brand';
+                        statusLabel = 'SENDING';
                       } else if (log.status === 'FAILED') {
                         statusVariant = 'error';
                         statusLabel = 'FAILED';

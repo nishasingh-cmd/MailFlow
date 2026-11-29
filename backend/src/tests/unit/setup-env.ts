@@ -1,5 +1,8 @@
 // Minimal, fake configuration so modules that import config/env can load in unit tests.
 // No real database / Redis connection is made by the unit tests.
+// Never load the developer's real backend/.env (secrets / real addresses) into tests:
+// dotenv/config reads DOTENV_CONFIG_PATH, so point it at a file that does not exist.
+process.env.DOTENV_CONFIG_PATH = '__unit_tests_do_not_load_real_env__';
 process.env.NODE_ENV = process.env.NODE_ENV || 'test';
 process.env.DATABASE_URL = process.env.DATABASE_URL || 'postgresql://test:test@127.0.0.1:1/test';
 process.env.REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:1';

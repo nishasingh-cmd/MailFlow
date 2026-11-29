@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "ts-node-dev --respawn --transpile-only src/index.ts",
     "build": "tsc",
+    "smtp:check": "node --require ts-node/register/transpile-only src/scripts/smtp-check.ts",
     "test": "node --require ts-node/register/transpile-only --test \"src/tests/unit/*.test.ts\"",
     "start": "node dist/index.js",
     "lint": "eslint src --ext .ts --max-warnings=0",

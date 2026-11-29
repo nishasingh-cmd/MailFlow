@@ -107,9 +107,21 @@ export class AuthController {
         res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
-      console.error('[auth.controller] Forgot password error:', err.message);
+      // Never return raw internal errors (Prisma messages include query details and server
+      // paths). Log the error class server-side; the client gets a generic message.
+      if (err.name === 'PrismaClientInitializationError') {
+        console.error('[auth.controller] Forgot password: database unavailable.');
+        res.status(503).json({
+          error: 'The service is temporarily unavailable. Please try again in a few minutes.',
+        });
+        return;
+      }
+      console.error(
+        `[auth.controller] Forgot password error (${err.name || 'Error'}):`,
+        (err.message || '').split('\n')[0]
+      );
       res.status(500).json({
-        error: err.message || 'Failed to process password reset request. Please try again later.',
+        error: 'Failed to process password reset request. Please try again later.',
       });
     }
   }

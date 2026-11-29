@@ -1,6 +1,13 @@
 import { CampaignStatus, QueueJobStatus } from '@prisma/client';
 import { prisma } from '../../config/db';
 import { SmtpService } from '../smtp/smtp.service';
+import {
+  toUserFacingSmtpError,
+  assertSmtpAccepted,
+  isPermanentSmtpError,
+  smtpResponseSummary,
+  SmtpSendInfo,
+} from '../smtp/smtp-errors';
 import { TrackingService } from '../tracking/tracking.service';
 import { htmlToText } from './campaign-content';
 import { recoverStuckJobs } from './stuck-jobs';
@@ -152,7 +159,7 @@ export class DeliveryWorker {
           // with a transient SENDING status. It becomes SENT only after the SMTP server accepts
           // the message, and is removed if the send attempt fails — no phantom "SENT" rows.
           let pendingLogId: string | null = null;
-          let info: { messageId?: string } | undefined;
+          let info: SmtpSendInfo | undefined;
           try {
             const log = await prisma.emailLog.create({
               data: {
@@ -169,34 +176,40 @@ export class DeliveryWorker {
             });
             pendingLogId = log.id;
 
-            const htmlWithTrackedLinks = await TrackingService.wrapLinksInHtml(
-              job.htmlBody,
-              log.id
-            );
-            const trackingPixel = await TrackingService.getTrackingPixelHtml(log.id);
-            const unsubscribe = await TrackingService.getUnsubscribeInfo(job.leadId);
-            const htmlWithPixel = `${htmlWithTrackedLinks}${unsubscribe.html}<br/><br/>${trackingPixel}`;
+            // Tracking + HTTPS unsubscribe only with a valid public HTTPS PUBLIC_BACKEND_URL;
+            // otherwise original links, no pixel, mailto: unsubscribe.
+            const email = await TrackingService.decorateOutgoingEmail({
+              html: job.htmlBody,
+              text: htmlToText(job.htmlBody),
+              logId: log.id,
+              leadId: job.leadId,
+              fromEmail,
+            });
 
             info = await transporter.sendMail({
               from: `"${fromName}" <${fromEmail}>`,
               to: job.recipientEmail,
               subject: job.subject,
-              html: htmlWithPixel,
-              text: `${htmlToText(job.htmlBody)}${unsubscribe.text}`,
-              headers: unsubscribe.headers,
+              html: email.html,
+              text: email.text,
+              headers: email.headers,
             });
+            // Success = the SMTP server accepted the recipient. A rejected recipient is a failure.
+            assertSmtpAccepted(info);
           } catch (sendError: unknown) {
             if (pendingLogId) {
               await prisma.emailLog.delete({ where: { id: pendingLogId } }).catch(() => {});
             }
-            const err = sendError as { message?: string };
-            const errorMessage = err.message || 'Email delivery failed';
+            // Auth failures (SMTP 535) get a clear, actionable message instead of the raw provider text.
+            const errorMessage = toUserFacingSmtpError(sendError);
             console.error(
               `[DeliveryWorker] Job ${job.id} failed (attempt ${attempts}/${job.maxRetries}):`,
               errorMessage
             );
 
-            if (attempts >= job.maxRetries) {
+            // Permanent errors (wrong credentials, rejected recipient, other 5xx) are not retried:
+            // they would fail again, and repeated bad logins can lock the sender's account.
+            if (attempts >= job.maxRetries || isPermanentSmtpError(sendError)) {
               // Final failure -> status = FAILED
               await prisma.emailQueue.update({
                 where: { id: job.id },
@@ -238,7 +251,11 @@ export class DeliveryWorker {
             continue;
           }
 
-          // Sent successfully. Bookkeeping failures below must NOT trigger a re-send.
+          // Accepted by the SMTP server ("sent" — NOT confirmed inbox delivery).
+          // Bookkeeping failures below must NOT trigger a re-send.
+          console.log(
+            `[DeliveryWorker] Job ${job.id} accepted by SMTP server (${smtpResponseSummary(info) || 'no reply code'})`
+          );
           try {
             const sentTime = new Date();
             const messageId = info?.messageId || null;

@@ -51,10 +51,9 @@ export default function ResetPassword() {
       toast.success('Your password has been reset successfully.');
     } catch (err: unknown) {
       const apiErr = err as { response?: { data?: { error?: string } }; message?: string };
-      const msg =
-        apiErr.response?.data?.error ||
-        apiErr.message ||
-        'Failed to reset password. The link may have expired.';
+      const msg = !apiErr.response
+        ? 'Cannot reach the MailFlow server. Check your connection (or that the server is running) and try again.'
+        : apiErr.response.data?.error || 'Failed to reset password. The link may have expired.';
       setError(msg);
       toast.error(msg);
     } finally {

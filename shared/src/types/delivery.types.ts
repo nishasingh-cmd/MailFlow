@@ -177,13 +177,19 @@ export interface PaginatedFailedQueueResponse {
 }
 
 export interface EmailStats {
+  /** Emails accepted by the SMTP server ("sent"). NOT the same as delivered. */
   totalSent: number;
-  delivered: number;
+  accepted?: number;
+  /** null = delivery is not confirmed by the provider (plain SMTP has no delivery events). */
+  delivered: number | null;
+  deliveryTracking?: 'UNAVAILABLE' | 'AVAILABLE';
   opened: number;
   pending: number;
   failed: number;
   successRate: number;
-  deliveryRate: number;
+  deliveryRate: number | null;
   openRate: number;
+  /** false = no valid public HTTPS PUBLIC_BACKEND_URL: no pixel / click tracking, mailto unsubscribe. */
+  trackingEnabled?: boolean;
   provider: string;
 }

@@ -29,7 +29,9 @@ export default function ForgotPassword() {
       toast.info('Password reset request processed.');
     } catch (err: unknown) {
       const apiErr = err as { response?: { data?: { error?: string } } };
-      const msg = apiErr.response?.data?.error ?? 'Failed to process request. Please try again.';
+      const msg = !apiErr.response
+        ? 'Cannot reach the MailFlow server. Check your connection (or that the server is running) and try again.'
+        : (apiErr.response.data?.error ?? 'Failed to process request. Please try again.');
       setError(msg);
     } finally {
       setLoading(false);

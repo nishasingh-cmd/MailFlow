@@ -22,6 +22,8 @@ import businessProfileRouter from './modules/business-profile/business-profile.r
 import trackingRouter from './modules/tracking/tracking.routes';
 import { DeliveryWorker } from './modules/delivery/delivery.worker';
 import { WhatsappWorker } from './modules/whatsapp/whatsapp.worker';
+import { SystemMailService } from './services/system-mail.service';
+import { TrackingService } from './modules/tracking/tracking.service';
 
 const app = express();
 
@@ -161,6 +163,19 @@ async function bootstrap() {
   if (!redisOk && env.NODE_ENV === 'production') {
     console.error('[bootstrap] Redis connection required in production. Exiting.');
     process.exit(1);
+  }
+
+  // Report system email status (non-blocking; never prints credentials)
+  SystemMailService.logStartupStatus().catch(() => {});
+
+  // Email open/click tracking needs a public HTTPS URL that recipients can reach.
+  const tracking = TrackingService.getEmailTrackingStatus();
+  if (tracking.enabled) {
+    console.log('[EmailTracking] Open/click tracking ENABLED (public HTTPS PUBLIC_BACKEND_URL).');
+  } else {
+    console.warn(
+      `[EmailTracking] Open/click tracking is OFF (${tracking.reason}). Outgoing emails keep their original links, have no tracking pixel and use a mailto: unsubscribe. Set PUBLIC_BACKEND_URL to a public https:// URL to enable tracking.`
+    );
   }
 
   // Start background email & whatsapp queue workers

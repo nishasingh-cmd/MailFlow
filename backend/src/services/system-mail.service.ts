@@ -32,6 +32,81 @@ export class SystemMailService {
     return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD);
   }
 
+  /** Names of required system SMTP variables that are missing (never their values). */
+  static missingSettings(): string[] {
+    const required: Array<[string, string]> = [
+      ['SMTP_HOST', env.SMTP_HOST],
+      ['SMTP_USER', env.SMTP_USER],
+      ['SMTP_PASSWORD', env.SMTP_PASSWORD],
+    ];
+    return required.filter(([, v]) => !v).map(([k]) => k);
+  }
+
+  /**
+   * SMTP "success" only means the server accepted the message for delivery. If it refused
+   * the recipient, nodemailer still resolves — treat that as a failure, never as sent.
+   */
+  static assertAccepted(
+    info: { accepted?: unknown[]; rejected?: unknown[]; response?: string },
+    recipientEmail: string
+  ): void {
+    const rejected = info.rejected ?? [];
+    const accepted = info.accepted ?? [];
+    if (rejected.length > 0 || accepted.length === 0) {
+      throw new Error(
+        `SMTP server did not accept recipient ${this.maskEmail(recipientEmail)} (response: ${String(
+          info.response || 'none'
+        ).slice(0, 120)})`
+      );
+    }
+  }
+
+  /**
+   * Check the SMTP connection + authentication. Returns a sanitized result (no secrets).
+   */
+  static async verifyConnection(): Promise<{ ok: boolean; detail: string }> {
+    if (!this.isConfigured()) {
+      return {
+        ok: false,
+        detail: `not configured (missing: ${this.missingSettings().join(', ')})`,
+      };
+    }
+    try {
+      const { transporter } = await this.getTransporter();
+      await transporter.verify();
+      return {
+        ok: true,
+        detail: `connected and authenticated to ${env.SMTP_HOST}:${env.SMTP_PORT} as ${this.maskEmail(env.SMTP_USER)}`,
+      };
+    } catch (error) {
+      const e = error as { code?: string; responseCode?: number; message?: string };
+      return {
+        ok: false,
+        detail: `${e.code || 'ERROR'}${e.responseCode ? ` ${e.responseCode}` : ''}: ${String(
+          e.message || ''
+        )
+          .split('\n')[0]
+          .slice(0, 160)}`,
+      };
+    }
+  }
+
+  /** One clear startup line so a missing / broken mail setup is never silent. */
+  static async logStartupStatus(): Promise<void> {
+    if (!this.isConfigured()) {
+      console.warn(
+        `[SystemMail] System email is NOT configured (missing: ${this.missingSettings().join(', ')}). ` +
+          (env.IS_PRODUCTION
+            ? 'Password reset and verification emails will FAIL.'
+            : 'Password reset links and verification codes will be PRINTED HERE instead of emailed.')
+      );
+      return;
+    }
+    const result = await this.verifyConnection();
+    if (result.ok) console.log(`[SystemMail] SMTP OK — ${result.detail}`);
+    else console.error(`[SystemMail] SMTP check FAILED — ${result.detail}`);
+  }
+
   /**
    * Development-only fallback when system SMTP is not configured: print the one-time
    * code / link to the backend console so local sign-up and password reset still work.
@@ -228,15 +303,18 @@ If you did not request this, you can safely ignore this email.
 — MailFlow Team
       `.trim();
 
-      await transporter.sendMail({
+      const info = await transporter.sendMail({
         from: `"${fromName}" <${fromEmail}>`,
         to: recipientEmail,
         subject: 'Reset your MailFlow password',
         text: textContent,
         html: htmlContent,
       });
+      this.assertAccepted(info, recipientEmail);
 
-      console.log(`[Auth] Password reset email dispatched successfully to: ${masked}`);
+      console.log(
+        `[Auth] Password reset email ACCEPTED by SMTP server for ${masked} (messageId=${info.messageId}). Inbox delivery is not confirmed by SMTP.`
+      );
     } catch (error: unknown) {
       const err = error as { message?: string };
       console.error(`[Auth] Password reset email delivery failed for ${masked}:`, err.message);
@@ -388,15 +466,18 @@ If you did not create a MailFlow account, you can safely ignore this email.
 — MailFlow Team
       `.trim();
 
-      await transporter.sendMail({
+      const info = await transporter.sendMail({
         from: `"${fromName}" <${fromEmail}>`,
         to: recipientEmail,
         subject: 'Your MailFlow verification code',
         text: textContent,
         html: htmlContent,
       });
+      this.assertAccepted(info, recipientEmail);
 
-      console.log(`[Auth] Verification code email sent email=${masked}`);
+      console.log(
+        `[Auth] Verification code email ACCEPTED by SMTP server for ${masked} (messageId=${info.messageId}).`
+      );
     } catch (error: unknown) {
       const err = error as { message?: string };
       console.error(`[Auth] Verification code email delivery failed for ${masked}:`, err.message);

@@ -377,7 +377,7 @@ export default function Dashboard() {
                   </span>
                 </div>
                 <p className="text-xs text-[var(--content-tertiary)]">
-                  Successfully delivered emails
+                  Accepted by your mail server (inbox delivery not confirmed)
                 </p>
               </div>
             </Card>
