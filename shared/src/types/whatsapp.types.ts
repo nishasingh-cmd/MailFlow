@@ -193,6 +193,10 @@ export interface WhatsappCallbackRequest {
   wabaId?: string;
   phoneNumberId?: string;
   redirectUri?: string;
+  /** 'new' = new number (registered for Cloud API); 'active' = Coexistence (never registered). */
+  onboardingType?: 'new' | 'active';
+  /** 6-digit two-step-verification PIN, used once for registration of a new number; never stored. */
+  pin?: string;
 }
 
 export interface WhatsappCallbackResponse {

@@ -3,11 +3,11 @@ import { AuthenticatedRequest } from '../../middleware/auth.middleware';
 import { WhatsappGeneratorService } from './whatsapp-generator.service';
 import { WhatsappService } from './whatsapp.service';
 import { resolveCampaignTemplateVariables } from './whatsapp-variable-resolver';
-import { PrismaClient } from '@prisma/client';
+
 import { decrypt } from '../../utils/crypto';
 import { env } from '../../config/env';
 
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 export class WhatsappController {
   static async generate(req: AuthenticatedRequest, res: Response): Promise<void> {
@@ -305,11 +305,7 @@ export class WhatsappController {
       }
 
       let token = '';
-      try {
-        token = decrypt(config.accessToken);
-      } catch {
-        token = config.accessToken;
-      }
+      token = decrypt(config.accessToken);
 
       const graphVersion = config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
       const wabaId = config.businessAccountId;
@@ -467,11 +463,7 @@ export class WhatsappController {
       // If live credentials exist, dispatch to Meta Cloud API
       if (config?.accessToken && config?.businessAccountId) {
         let token = '';
-        try {
-          token = decrypt(config.accessToken);
-        } catch {
-          token = config.accessToken;
-        }
+        token = decrypt(config.accessToken);
 
         const graphVersion = config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
         const wabaId = config.businessAccountId;
@@ -562,11 +554,7 @@ export class WhatsappController {
 
       if (config?.accessToken && config?.businessAccountId) {
         let token = '';
-        try {
-          token = decrypt(config.accessToken);
-        } catch {
-          token = config.accessToken;
-        }
+        token = decrypt(config.accessToken);
 
         const graphVersion = config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
         const wabaId = config.businessAccountId;

@@ -1,7 +1,7 @@
-import { PrismaClient, CampaignStatus, Prisma } from '@prisma/client';
+import { CampaignStatus, Prisma } from '@prisma/client';
 import { UpdateCampaignInput, QueryCampaignsInput } from './campaigns.validation';
 
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 export class CampaignsService {
   /**

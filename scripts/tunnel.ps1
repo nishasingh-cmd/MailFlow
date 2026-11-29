@@ -1,11 +1,7 @@
-# MailFlow Cloudflare Tunnel - v5 (Final)
-# FIX 1: Frontend uses https://localhost:5173 --no-tls-verify  (Vite runs HTTPS via mkcert)
-# FIX 2: Direct Start-Process with RedirectStandardError (no batch files, no buffering)
-# FIX 3: Watchdog auto-restarts dead tunnels
-
 $ScriptDir        = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ProjectRoot      = Split-Path -Parent $ScriptDir
 $FrontendEnvLocal = Join-Path $ProjectRoot "frontend\.env.local"
+$BackendEnvFile   = Join-Path $ProjectRoot "backend\.env"
 
 # ─── Find cloudflared ───────────────────────────────────────────────────────
 $CF = $null
@@ -95,9 +91,29 @@ if ($null -eq $beUrl) {
     Get-Content $beErr -ErrorAction SilentlyContinue | Select-Object -First 12 | ForEach-Object { Write-Host "    $_" -ForegroundColor DarkGray }
 }
 
-# ─── Update .env.local ───────────────────────────────────────────────────────
+# ─── Update .env.local (frontend API URL) ───────────────────────────────────
 if ($beUrl) {
     Set-Content -Path $FrontendEnvLocal -Value "VITE_API_BASE_URL=$beUrl/api" -Encoding UTF8
+}
+
+# ─── Update backend/.env FRONTEND_URL (for reset-password emails) ────────────
+if ($feUrl -and (Test-Path $BackendEnvFile)) {
+    $envContent = Get-Content $BackendEnvFile -Raw
+    $envContent = $envContent -replace '(?m)^FRONTEND_URL=.*$', "FRONTEND_URL=$feUrl"
+    Set-Content -Path $BackendEnvFile -Value $envContent.TrimEnd() -Encoding UTF8
+    Write-Host "  [OK] backend/.env  =>  FRONTEND_URL=$feUrl" -ForegroundColor DarkGreen
+}
+
+# ─── Update backend/.env PUBLIC_BACKEND_URL (tracking pixels, click + unsubscribe links) ──
+if ($beUrl -and (Test-Path $BackendEnvFile)) {
+    $envContent = Get-Content $BackendEnvFile -Raw
+    if ($envContent -match '(?m)^PUBLIC_BACKEND_URL=') {
+        $envContent = $envContent -replace '(?m)^PUBLIC_BACKEND_URL=.*$', "PUBLIC_BACKEND_URL=$beUrl"
+    } else {
+        $envContent = $envContent.TrimEnd() + "`r`nPUBLIC_BACKEND_URL=$beUrl"
+    }
+    Set-Content -Path $BackendEnvFile -Value $envContent.TrimEnd() -Encoding UTF8
+    Write-Host "  [OK] backend/.env  =>  PUBLIC_BACKEND_URL=$beUrl  (restart backend to apply)" -ForegroundColor DarkGreen
 }
 
 # ─── Print results ───────────────────────────────────────────────────────────
@@ -130,7 +146,7 @@ if ($feUrl -and $beUrl) {
     Write-Host "  2. Login for Business > Allowed Domains  : $feUrl" -ForegroundColor DarkCyan
     Write-Host "  3. WhatsApp > Embedded Signup Builder    : $feUrl" -ForegroundColor DarkCyan
     Write-Host "  4. WhatsApp Webhook Callback URL         : $beUrl/api/whatsapp/webhook" -ForegroundColor DarkGreen
-    Write-Host "     WhatsApp Webhook Verify Token         : mailflow_verify_2026_x7k9" -ForegroundColor DarkGreen
+    Write-Host "     WhatsApp Webhook Verify Token         : value of WHATSAPP_WEBHOOK_VERIFY_TOKEN in backend/.env" -ForegroundColor DarkGreen
 }
 
 Write-Host ""
@@ -164,6 +180,14 @@ try {
     $beProc | Stop-Process -Force -ErrorAction SilentlyContinue
     Get-Process -Name "cloudflared" -ErrorAction SilentlyContinue | Stop-Process -Force
     Set-Content -Path $FrontendEnvLocal -Value "VITE_API_BASE_URL=http://localhost:3001/api" -Encoding UTF8
-    Write-Host "  Done. .env.local restored to localhost." -ForegroundColor Red
+    # Restore backend FRONTEND_URL to localhost
+    if (Test-Path $BackendEnvFile) {
+        $envContent = Get-Content $BackendEnvFile -Raw
+        $envContent = $envContent -replace '(?m)^FRONTEND_URL=.*$', 'FRONTEND_URL=https://localhost:5173'
+        # Tunnel URL is gone: remove PUBLIC_BACKEND_URL so links fall back to localhost
+        $envContent = $envContent -replace '(?m)^PUBLIC_BACKEND_URL=.*(\r?\n)?', ''
+        Set-Content -Path $BackendEnvFile -Value $envContent.TrimEnd() -Encoding UTF8
+    }
+    Write-Host "  Done. .env.local + backend FRONTEND_URL / PUBLIC_BACKEND_URL restored to localhost." -ForegroundColor Red
     Write-Host ""
 }

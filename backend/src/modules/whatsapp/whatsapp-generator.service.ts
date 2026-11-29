@@ -1,15 +1,14 @@
-import { PrismaClient } from '@prisma/client';
 import { env } from '../../config/env';
 import { personalizeText } from '../../utils/personalization';
 
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 export class WhatsappGeneratorService {
   private static async callGemini(prompt: string): Promise<string> {
     const apiKey = env.GEMINI_API_KEY;
     if (!apiKey) return '';
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${apiKey}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 2_500);
 
@@ -194,12 +193,7 @@ ${ctaText}`;
       if (config?.accessToken && config?.businessAccountId) {
         try {
           const { decrypt } = await import('../../utils/crypto');
-          let token = config.accessToken;
-          try {
-            token = decrypt(config.accessToken);
-          } catch {
-            /* use raw if decryption fails */
-          }
+          const token = decrypt(config.accessToken);
 
           const version = config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
           const url =

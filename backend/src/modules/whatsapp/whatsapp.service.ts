@@ -1,10 +1,10 @@
-import { PrismaClient, QueueJobStatus, Prisma } from '@prisma/client';
+import { QueueJobStatus, Prisma } from '@prisma/client';
+import { prisma } from '../../config/db';
 import { WhatsappGeneratorService } from './whatsapp-generator.service';
-import { WhatsappTemplateService } from './whatsapp-template.service';
 import { resolveCampaignTemplateVariables } from './whatsapp-variable-resolver';
-import { env } from '../../config/env';
-
-const prisma = new PrismaClient();
+import { env, isMockWhatsappEnabled } from '../../config/env';
+import { WhatsappProviderFactory, WhatsappNotConnectedError } from './whatsapp-provider';
+import { leadsToEnqueueForCampaign } from '../delivery/campaign-content';
 
 export class WhatsappService {
   /**
@@ -59,8 +59,16 @@ export class WhatsappService {
       variables?: Record<string, string>;
       sendAll?: boolean;
       phone?: string;
+      /** Campaign (re)launch: leads already handled for this campaign are skipped silently. */
+      campaignResume?: boolean;
     }
   ) {
+    // Never pretend to send: an account without its own WhatsApp connection gets a clear error
+    // (the simulated provider is only available when WHATSAPP_PROVIDER=MOCK outside production).
+    if (!isMockWhatsappEnabled() && !(await WhatsappProviderFactory.isConnected(userId))) {
+      throw new WhatsappNotConnectedError();
+    }
+
     let targetLeads: Array<{
       id: string;
       name: string;
@@ -111,18 +119,24 @@ export class WhatsappService {
       throw new Error('No valid leads selected for WhatsApp outreach.');
     }
 
-    let template: { id: string; body: string } | null = null;
-    if (input.templateId) {
-      const client = prisma as unknown as {
-        whatsappTemplate?: {
-          findFirst: (args: unknown) => Promise<{ id: string; body: string } | null>;
+    // Campaign idempotency: a lead already sent / failed / queued for this campaign is never
+    // queued again on resume or re-launch (failed jobs are retried only via explicit Retry).
+    let skippedAlreadyHandled = 0;
+    if (input.campaignId) {
+      const existingJobs = await prisma.whatsappQueue.findMany({
+        where: { userId, campaignId: input.campaignId },
+        select: { leadId: true, status: true },
+      });
+      const remaining = leadsToEnqueueForCampaign(targetLeads, existingJobs);
+      skippedAlreadyHandled = targetLeads.length - remaining.length;
+      targetLeads = remaining;
+      if (targetLeads.length === 0) {
+        return {
+          message: 'All campaign leads were already handled — nothing new to queue.',
+          count: 0,
+          jobs: [],
         };
-      };
-      template =
-        (await client.whatsappTemplate?.findFirst({
-          where: { id: input.templateId, userId },
-          select: { id: true, body: true },
-        })) || null;
+      }
     }
 
     const campaign = input.campaignId
@@ -149,7 +163,9 @@ export class WhatsappService {
     const queueItems: Prisma.WhatsappQueueUncheckedCreateInput[] = [];
 
     for (const lead of targetLeads) {
-      const activePhone = input.phone?.trim() || lead.phone?.trim();
+      // A phone override only makes sense for a single recipient.
+      const activePhone =
+        (targetLeads.length === 1 ? input.phone?.trim() : undefined) || lead.phone?.trim();
 
       if (!activePhone) {
         if (targetLeads.length === 1) {
@@ -190,6 +206,12 @@ export class WhatsappService {
 
       let messageText: string = input.message || '';
 
+      // Product rule: outbound WhatsApp is ALWAYS an approved Meta template. The only exception
+      // is a free-text reply the user typed themselves, to a single lead, inside the 24-hour
+      // customer service window. AI never generates free-form WhatsApp text.
+      const canSendUserTypedText =
+        !input.campaignId && isWithin24h && Boolean(input.message?.trim()) && !input.templateName;
+
       if (
         campaign?.whatsappVariableMapping &&
         typeof campaign.whatsappVariableMapping === 'object' &&
@@ -209,7 +231,7 @@ export class WhatsappService {
           senderContext
         );
         templateParams = resolved.params;
-      } else if (!isWithin24h) {
+      } else if (!canSendUserTypedText) {
         sendType = 'TEMPLATE';
         useTemplate = true;
         templateName = input.templateName || env.WHATSAPP_DEFAULT_TEMPLATE_NAME || 'cold_outreach';
@@ -254,30 +276,8 @@ export class WhatsappService {
             messageText = rendered;
           }
         }
-      } else {
-        if (template) {
-          const mergedVars: Record<string, string> = {
-            contact_name: lead.name,
-            name: lead.name,
-            company_name: lead.company || 'your company',
-            company: lead.company || 'your company',
-            email: lead.email,
-            phone: activePhone,
-            ...(input.variables || {}),
-          };
-          messageText = WhatsappTemplateService.substituteVariables(template.body, mergedVars);
-        } else if (!messageText) {
-          const draft = await prisma.whatsappDraft.findFirst({
-            where: { userId, leadId: lead.id },
-          });
-          if (draft?.message) {
-            messageText = draft.message;
-          } else {
-            const generated = await WhatsappGeneratorService.generateMessage(userId, lead.id);
-            messageText = generated.message;
-          }
-        }
       }
+      // else: TEXT send of the user's own typed message (messageText = input.message).
 
       queueItems.push({
         userId,
@@ -298,6 +298,9 @@ export class WhatsappService {
     }
 
     if (queueItems.length === 0) {
+      if (input.campaignResume && skippedAlreadyHandled > 0) {
+        return { message: 'No new WhatsApp messages to queue.', count: 0, jobs: [] };
+      }
       throw new Error('No leads with valid phone numbers were found to queue.');
     }
 
@@ -455,7 +458,10 @@ export class WhatsappService {
       let templateName: string | null = null;
       let templateParams: Prisma.InputJsonValue | typeof Prisma.JsonNull = Prisma.JsonNull;
 
-      if (isWithin24h) {
+      // Template jobs stay templates. Only a user-typed TEXT reply may be re-sent as text,
+      // and only while the 24-hour service window is still open.
+      const wasTemplate = job.useTemplate || job.sendType === 'TEMPLATE';
+      if (isWithin24h && !wasTemplate) {
         sendType = 'TEXT';
         useTemplate = false;
         templateName = null;

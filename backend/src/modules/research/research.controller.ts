@@ -6,6 +6,7 @@ import { Response } from 'express';
 import { AuthenticatedRequest } from '../../middleware/auth.middleware';
 import { ResearchService } from './research.service';
 import { researchSingleSchema, bulkResearchSchema } from './research.validation';
+import { firstZodMessage } from '../../utils/zod-error';
 
 export class ResearchController {
   /**
@@ -22,7 +23,7 @@ export class ResearchController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request' });
         return;
       }
       if (err.message === 'LEAD_NOT_FOUND') {
@@ -52,7 +53,7 @@ export class ResearchController {
     } catch (error: unknown) {
       const err = error as { name?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request' });
         return;
       }
       console.error('[research.controller] Bulk research error:', error);

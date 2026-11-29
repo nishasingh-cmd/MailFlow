@@ -57,6 +57,8 @@ export interface ParsedFilePreview {
   totalRows: number;
   fileName: string;
   fileSize: number;
+  /** Names of additional worksheets that were NOT imported (only the first sheet is read). */
+  ignoredSheets?: string[];
 }
 
 export interface InvalidLeadRow {

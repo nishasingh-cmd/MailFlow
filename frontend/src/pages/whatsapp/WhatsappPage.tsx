@@ -800,10 +800,11 @@ export default function WhatsappPage() {
       <ConnectWhatsAppModal
         open={connectModalOpen}
         onClose={() => setConnectModalOpen(false)}
-        onSuccess={() => {
+        onSuccess={(_config, warnings) => {
           fetchStats();
           fetchHistory(true);
           toast.success('WhatsApp Business connected successfully!');
+          warnings.forEach((w) => toast.warning({ title: 'Action needed', description: w }));
         }}
       />
 

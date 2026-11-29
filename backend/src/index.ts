@@ -3,7 +3,6 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { execSync } from 'child_process';
 import { Server } from 'http';
-// Reloaded with new WHATSAPP_CONFIG_ID: 1807078397269645
 import { env } from './config/env';
 import { checkRedisConnection, closeRedisConnection } from './config/redis';
 import healthRouter from './routes/health';
@@ -26,13 +25,23 @@ import { WhatsappWorker } from './modules/whatsapp/whatsapp.worker';
 
 const app = express();
 
+// Resolve the real client IP behind a reverse proxy / cloudflared tunnel (used by rate limiters).
+app.set('trust proxy', env.TRUST_PROXY);
+
 app.use(
   helmet({
     crossOriginResourcePolicy: { policy: 'cross-origin' },
   })
 );
 app.use(cors());
-app.use(express.json());
+app.use(
+  express.json({
+    // Keep the exact raw bytes: Meta webhook signatures are computed over the raw body.
+    verify: (req, _res, buf) => {
+      (req as express.Request & { rawBody?: Buffer }).rawBody = buf;
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true }));
 
 app.get('/', (_req, res) => {

@@ -2,6 +2,7 @@ import { Response } from 'express';
 import { AuthenticatedRequest } from '../../middleware/auth.middleware';
 import { SmtpService } from './smtp.service';
 import { saveSmtpSchema, testSmtpSchema } from './smtp.validation';
+import { firstZodMessage } from '../../utils/zod-error';
 
 export class SmtpController {
   /**
@@ -32,7 +33,7 @@ export class SmtpController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid SMTP settings' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid SMTP settings' });
         return;
       }
       res.status(400).json({ error: err.message || 'Failed to save SMTP configuration' });
@@ -51,7 +52,7 @@ export class SmtpController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid test parameters' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid test parameters' });
         return;
       }
       res.status(400).json({ error: err.message || 'SMTP Connection test failed' });

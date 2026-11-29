@@ -1,7 +1,6 @@
-import { PrismaClient, QueueJobStatus, CampaignStatus } from '@prisma/client';
-import { WhatsappProviderFactory } from './whatsapp-provider';
-
-const prisma = new PrismaClient();
+import { QueueJobStatus, CampaignStatus } from '@prisma/client';
+import { prisma } from '../../config/db';
+import { WhatsappProviderFactory, WhatsappSendError } from './whatsapp-provider';
 
 export class WhatsappWorker {
   private static isRunning = false;
@@ -43,6 +42,11 @@ export class WhatsappWorker {
         where: {
           status: 'PENDING' as QueueJobStatus,
           scheduledAt: { lte: now },
+          // Respect campaign pause / cancel (non-campaign sends have no campaign).
+          OR: [
+            { campaignId: null },
+            { campaign: { status: { notIn: ['PAUSED', 'CANCELLED'] as CampaignStatus[] } } },
+          ],
         },
         take: 5,
         orderBy: { scheduledAt: 'asc' },
@@ -74,6 +78,7 @@ export class WhatsappWorker {
         );
 
         let provider;
+        let acceptedMessageId: string | null = null;
         try {
           provider = await WhatsappProviderFactory.getProviderForUser(job.userId);
           console.log(`[Provider] Selected Provider: ${provider.name} for Queue ID: ${job.id}`);
@@ -88,6 +93,7 @@ export class WhatsappWorker {
             templateName: job.templateName || undefined,
             templateParams: (job.templateParams as string[]) || undefined,
           });
+          acceptedMessageId = result.messageId; // Meta accepted it: must never be re-sent
 
           const sentTime = new Date();
           const finalSentMessage = result.finalMessage || job.message;
@@ -152,15 +158,51 @@ export class WhatsappWorker {
 
           // Update Lead status to CONTACTED
           await prisma.lead
-            .update({
-              where: { id: job.leadId },
-              data: { status: 'CONTACTED' },
-            })
+            .updateMany({ where: { id: job.leadId, status: 'NEW' }, data: { status: 'CONTACTED' } })
             .catch(() => {});
         } catch (error: unknown) {
           const err = error as Error;
           const errorMessage = err.message || 'WhatsApp delivery failed';
           const providerName = provider?.name || 'META_CLOUD';
+
+          if (acceptedMessageId) {
+            // The message WAS sent; only bookkeeping failed. Never mark it failed / re-send it.
+            console.error(
+              `[Worker] Queue ID ${job.id} sent (wamid=${acceptedMessageId}) but bookkeeping failed:`,
+              errorMessage
+            );
+            await prisma.whatsappQueue
+              .update({
+                where: { id: job.id },
+                data: {
+                  status: 'SENT' as QueueJobStatus,
+                  messageId: acceptedMessageId,
+                  sentAt: new Date(),
+                },
+              })
+              .catch(() => {});
+            if (job.campaignId) await this.checkCampaignCompletion(job.userId, job.campaignId);
+            continue;
+          }
+
+          const retriable = error instanceof WhatsappSendError && error.retriable;
+          if (retriable && attempts < job.maxRetries) {
+            // Transient failure: automatic retry with backoff (30s, 2m, 5m).
+            const backoffMs = attempts === 1 ? 30_000 : attempts === 2 ? 120_000 : 300_000;
+            const nextSchedule = new Date(Date.now() + backoffMs);
+            console.warn(
+              `[Worker] Queue ID ${job.id} transient failure (attempt ${attempts}/${job.maxRetries}); retrying at ${nextSchedule.toISOString()}: ${errorMessage}`
+            );
+            await prisma.whatsappQueue.update({
+              where: { id: job.id },
+              data: {
+                status: 'PENDING' as QueueJobStatus,
+                scheduledAt: nextSchedule,
+                errorMessage: `Attempt ${attempts} failed: ${errorMessage}. Retrying automatically.`,
+              },
+            });
+            continue;
+          }
 
           console.error(
             `[Worker] ❌ Queue ID ${job.id} FAILED on attempt ${attempts}/${job.maxRetries}:`,

@@ -410,9 +410,10 @@ export function WhatsappIntegrationTab({
     reset: resetSignup,
   } = useMetaEmbeddedSignup(
     useCallback(
-      (newConfig: WhatsappConfigData) => {
+      (newConfig: WhatsappConfigData, warnings: string[]) => {
         setConfig(newConfig);
         toast.success('WhatsApp Business connected successfully!');
+        warnings.forEach((w) => toast.warning({ title: 'Action needed', description: w }));
         onUpdated();
       },
       [toast, onUpdated]

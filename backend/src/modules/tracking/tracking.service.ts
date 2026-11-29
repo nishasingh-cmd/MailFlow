@@ -1,11 +1,94 @@
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
+import { resolveAllowedClickTarget, normalizeHttpUrl } from '../../utils/click-target';
+import { signValue, verifySignedValue } from '../../utils/crypto';
 
 let cachedTunnelUrl: string | null = null;
 let lastTunnelCheck = 0;
 
+export type ClickResolution = { url: string; mode: 'redirect' | 'confirm' } | null;
+
+const clickSigPayload = (logId: string, url: string) => `click:${logId}:${url}`;
+const unsubscribeSigPayload = (leadId: string) => `unsubscribe:${leadId}`;
+
 export class TrackingService {
+  /**
+   * Decide how to handle a click-tracking request (open-redirect protection):
+   * - signed link (all links in emails sent from now on)            → redirect
+   * - unsigned, but the URL is in the campaign email actually sent  → redirect
+   * - unsigned legacy link on a real log (e.g. one-to-one emails)   → confirmation page
+   * - anything else                                                → refused (null)
+   */
+  static async resolveClickTarget(
+    logId: string,
+    target: string | undefined,
+    signature?: string
+  ): Promise<ClickResolution> {
+    const normalized = normalizeHttpUrl(target);
+    if (!target || !normalized) return null;
+    if (signature && verifySignedValue(clickSigPayload(logId, target), signature)) {
+      return { url: normalized, mode: 'redirect' };
+    }
+
+    const log = await prisma.emailLog.findUnique({
+      where: { id: logId },
+      select: { queueId: true },
+    });
+    if (!log) return null;
+    if (log.queueId) {
+      const job = await prisma.emailQueue.findUnique({
+        where: { id: log.queueId },
+        select: { htmlBody: true },
+      });
+      const allowed = resolveAllowedClickTarget(target, job?.htmlBody);
+      if (allowed) return { url: allowed, mode: 'redirect' };
+    }
+    return { url: normalized, mode: 'confirm' };
+  }
+
+  /** Signed one-click unsubscribe link, footer and RFC 8058 headers for a lead. */
+  static async getUnsubscribeInfo(leadId: string): Promise<{
+    url: string;
+    html: string;
+    text: string;
+    headers: Record<string, string>;
+  }> {
+    const baseUrl = await this.getPublicBaseUrl();
+    const url = `${baseUrl}/api/tracking/unsubscribe/${encodeURIComponent(leadId)}?sig=${signValue(
+      unsubscribeSigPayload(leadId)
+    )}`;
+    return {
+      url,
+      html: `<p style="margin-top:24px;font-size:12px;color:#888888;">If you'd prefer not to receive these emails, you can <a href="${url}" style="color:#888888;">unsubscribe</a>.</p>`,
+      text: `\n\n--\nUnsubscribe: ${url}`,
+      headers: {
+        'List-Unsubscribe': `<${url}>`,
+        'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click',
+      },
+    };
+  }
+
+  static verifyUnsubscribeSignature(leadId: string, signature: string | undefined): boolean {
+    return (
+      Boolean(signature) && verifySignedValue(unsubscribeSigPayload(leadId), signature as string)
+    );
+  }
+
+  /** Mark the lead as unsubscribed (email outreach stops). Returns false if unknown lead. */
+  static async unsubscribeLead(leadId: string): Promise<boolean> {
+    const result = await prisma.lead.updateMany({
+      where: { id: leadId },
+      data: { status: 'UNSUBSCRIBED' },
+    });
+    if (result.count > 0) {
+      // Stop any queued emails to this lead.
+      await prisma.emailQueue.updateMany({
+        where: { leadId, status: 'PENDING' },
+        data: { status: 'CANCELLED', errorMessage: 'Recipient unsubscribed' },
+      });
+    }
+    return result.count > 0;
+  }
+
   /**
    * Resolve public base URL for tracking pixels (e.g. ngrok tunnel or configured env)
    */
@@ -85,10 +168,7 @@ export class TrackingService {
 
       // Update recipient lead status to CONTACTED if currently NEW
       await prisma.lead
-        .update({
-          where: { id: log.leadId },
-          data: { status: 'CONTACTED' },
-        })
+        .updateMany({ where: { id: log.leadId, status: 'NEW' }, data: { status: 'CONTACTED' } })
         .catch(() => {});
 
       return true;
@@ -126,7 +206,8 @@ export class TrackingService {
           return match;
         }
 
-        const trackingClickUrl = `${baseUrl}/api/tracking/click/${logId}?url=${encodeURIComponent(originalUrl)}${bypassParam}`;
+        const sig = signValue(clickSigPayload(logId, originalUrl));
+        const trackingClickUrl = `${baseUrl}/api/tracking/click/${logId}?url=${encodeURIComponent(originalUrl)}&sig=${sig}${bypassParam}`;
         return `<a ${prefix}href="${trackingClickUrl}"${suffix}>`;
       }
     );

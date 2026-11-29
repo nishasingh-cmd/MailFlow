@@ -226,15 +226,16 @@ export const whatsappService = {
     return envelope.data;
   },
 
-  async handleCallback(req: WhatsappCallbackRequest): Promise<{ config: WhatsappConfigData }> {
-    const { data: envelope } = await api.post<ApiEnvelope<{ config: WhatsappConfigData }>>(
-      '/whatsapp/callback',
-      req
-    );
+  async handleCallback(
+    req: WhatsappCallbackRequest
+  ): Promise<{ config: WhatsappConfigData; warnings: string[] }> {
+    const { data: envelope } = await api.post<
+      ApiEnvelope<{ config: WhatsappConfigData; warnings?: string[] }>
+    >('/whatsapp/callback', req);
     if (!envelope.success) {
       throw new Error((envelope as unknown as { error?: string }).error || 'Connection failed.');
     }
-    return envelope.data;
+    return { config: envelope.data.config, warnings: envelope.data.warnings ?? [] };
   },
 
   async refresh(): Promise<{ config: WhatsappConfigData }> {

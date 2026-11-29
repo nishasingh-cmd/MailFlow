@@ -217,6 +217,7 @@ export function parseFileBuffer(
     totalRows: rawJson.length,
     fileName,
     fileSize,
+    ignoredSheets: workbook.SheetNames.slice(1),
   };
 }
 

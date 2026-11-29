@@ -71,6 +71,12 @@ export function ImportLeadsModal({ isOpen, onClose, onSuccess }: ImportLeadsModa
       const preview = await leadService.uploadPreview(file);
       setPreviewData(preview);
       setColumnMapping(preview.autoMapping || {});
+      if (preview.ignoredSheets && preview.ignoredSheets.length > 0) {
+        toast.warning({
+          title: 'Only the first worksheet will be imported',
+          description: `Ignored sheet(s): ${preview.ignoredSheets.join(', ')}. Upload each sheet as a separate file to import it.`,
+        });
+      }
       setStep('PREVIEW');
     } catch (err: unknown) {
       const errorObj = err as { response?: { data?: { error?: string } } };

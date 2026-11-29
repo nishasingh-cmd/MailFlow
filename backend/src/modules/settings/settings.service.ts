@@ -1,10 +1,9 @@
-import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import { encrypt, decrypt } from '../../utils/crypto';
-import { env } from '../../config/env';
+import { env, publicWebhookUrl } from '../../config/env';
 import { MetaWhatsappProvider } from '../whatsapp/whatsapp-provider';
 
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 type WhatsappConfigDb = {
   upsert: (args: unknown) => Promise<Record<string, unknown>>;
@@ -75,7 +74,7 @@ export class SettingsService {
       hasAppSecret: Boolean(waAny?.appSecret),
       graphApiVersion:
         (waAny?.graphApiVersion as string) || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0',
-      webhookUrl: wa?.webhookUrl || `https://api.mailflow.io/v1/webhooks/whatsapp/${userId}`,
+      webhookUrl: publicWebhookUrl(),
       status: (wa?.status || 'MOCK_ACTIVE') as
         'MOCK_ACTIVE' | 'CONNECTED' | 'DISCONNECTED' | 'FAILED',
       errorMessage: (waAny?.errorMessage as string) || null,
@@ -315,7 +314,7 @@ export class SettingsService {
     }
 
     try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${rawKey}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${rawKey}`;
       const res = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -337,7 +336,7 @@ export class SettingsService {
           success: true,
           message: 'AI Provider connection test successful! API Key validated.',
           status: 'CONNECTED',
-          testedModel: 'gemini-1.5-flash',
+          testedModel: env.GEMINI_MODEL,
         };
       } else {
         await prisma.aiConfig.updateMany({
@@ -405,10 +404,10 @@ export class SettingsService {
         businessAccountId: input.businessAccountId || null,
         phoneNumberId: input.phoneNumberId || null,
         accessToken: encryptedToken,
-        webhookVerifyToken: input.webhookVerifyToken || 'mailflow_verify_token',
+        webhookVerifyToken: input.webhookVerifyToken || null,
         appSecret: encryptedSecret,
         graphApiVersion: input.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0',
-        webhookUrl: `https://api.mailflow.io/v1/webhooks/whatsapp/${userId}`,
+        webhookUrl: publicWebhookUrl(),
         status,
       },
       update: {
@@ -460,12 +459,7 @@ export class SettingsService {
       };
     }
 
-    let rawToken = wa.accessToken;
-    try {
-      rawToken = decrypt(wa.accessToken);
-    } catch {
-      rawToken = wa.accessToken;
-    }
+    const rawToken = decrypt(wa.accessToken);
 
     const testRes = await MetaWhatsappProvider.testConnection({
       phoneNumberId: wa.phoneNumberId,
@@ -510,7 +504,7 @@ export class SettingsService {
         businessAccountId: null,
         phoneNumberId: null,
         accessToken: null,
-        webhookVerifyToken: 'mailflow_verify_token',
+        webhookVerifyToken: null,
         appSecret: null,
         graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION || 'v25.0',
         lastTestedAt: now,

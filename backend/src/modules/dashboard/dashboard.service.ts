@@ -1,6 +1,4 @@
-import { PrismaClient } from '@prisma/client';
-
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 export interface DashboardRecentCampaign {
   id: string;
@@ -104,7 +102,9 @@ export class DashboardService {
 
     // Map recent campaigns to clean response shape
     const recentCampaigns: DashboardRecentCampaign[] = recentCampaignsRaw.map((camp) => {
-      const sent = camp.emailLogs.filter((l) => l.status === 'SENT').length;
+      const sent = camp.emailLogs.filter(
+        (l) => l.status === 'SENT' || l.status === 'OPENED'
+      ).length;
       const failed = camp.emailLogs.filter((l) => l.status === 'FAILED').length;
       return {
         id: camp.id,

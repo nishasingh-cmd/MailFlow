@@ -5,7 +5,7 @@ import { WhatsappConfigData } from '@mailflow/shared';
 interface ConnectWhatsAppModalProps {
   open: boolean;
   onClose: () => void;
-  onSuccess?: (config: WhatsappConfigData) => void;
+  onSuccess?: (config: WhatsappConfigData, warnings: string[]) => void;
 }
 
 type NumberType = 'new' | 'active';
@@ -70,11 +70,18 @@ function toEnglishError(msg: string | null): string {
 export function ConnectWhatsAppModal({ open, onClose, onSuccess }: ConnectWhatsAppModalProps) {
   const [selected, setSelected] = useState<NumberType>('new');
   const [otpConfirmed, setOtpConfirmed] = useState(false);
+  const [pin, setPin] = useState('');
 
-  const { status, error, launch, reset } = useMetaEmbeddedSignup((newConfig) => {
-    onSuccess?.(newConfig);
+  const { status, error, launch, reset } = useMetaEmbeddedSignup((newConfig, warnings) => {
+    setPin('');
+    onSuccess?.(newConfig, warnings);
     onClose();
   });
+
+  // New numbers must be registered for the Cloud API with a 6-digit two-step-verification PIN.
+  // Coexistence (active WhatsApp Business App) numbers are never registered, so no PIN.
+  const pinRequired = selected === 'new';
+  const pinValid = !pinRequired || /^d{6}$/.test(pin);
 
   const isConnecting =
     status === 'loading_sdk' || status === 'signing_up' || status === 'processing';
@@ -82,12 +89,13 @@ export function ConnectWhatsAppModal({ open, onClose, onSuccess }: ConnectWhatsA
   const handleClose = () => {
     if (isConnecting) return;
     reset();
+    setPin('');
     onClose();
   };
 
   const handleConnect = () => {
-    if (!otpConfirmed || isConnecting) return;
-    launch(selected);
+    if (!otpConfirmed || !pinValid || isConnecting) return;
+    launch(selected, pinRequired ? pin : undefined);
   };
 
   if (!open) return null;
@@ -185,6 +193,32 @@ export function ConnectWhatsAppModal({ open, onClose, onSuccess }: ConnectWhatsA
               );
             })}
           </div>
+
+          {/* Two-step verification PIN (new numbers only) */}
+          {pinRequired && (
+            <div className="rounded-xl border border-gray-200 bg-white px-4 py-4 space-y-2">
+              <label htmlFor="wa-pin" className="text-sm font-semibold text-gray-800 block">
+                6-digit two-step verification PIN
+              </label>
+              <input
+                id="wa-pin"
+                type="password"
+                inputMode="numeric"
+                autoComplete="off"
+                maxLength={6}
+                value={pin}
+                disabled={isConnecting}
+                onChange={(e) => setPin(e.target.value.replace(/D/g, '').slice(0, 6))}
+                placeholder="••••••"
+                className="w-40 tracking-[0.4em] text-center rounded-lg border border-gray-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <p className="text-xs text-gray-500 leading-relaxed">
+                Used once to register your number with the WhatsApp Cloud API. If the number already
+                has a two-step verification PIN, enter that PIN; otherwise this becomes its PIN.
+                MailFlow does not store it.
+              </p>
+            </div>
+          )}
 
           {/* Verification Requirements */}
           <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-4">
@@ -293,9 +327,9 @@ export function ConnectWhatsAppModal({ open, onClose, onSuccess }: ConnectWhatsA
             </button>
             <button
               onClick={handleConnect}
-              disabled={!otpConfirmed || isConnecting}
+              disabled={!otpConfirmed || !pinValid || isConnecting}
               className={`px-5 py-2 text-sm font-semibold rounded-lg flex items-center gap-2 transition-all ${
-                otpConfirmed && !isConnecting
+                otpConfirmed && pinValid && !isConnecting
                   ? 'bg-[#1877F2] text-white hover:bg-[#166FE5] shadow-sm cursor-pointer'
                   : isConnecting
                     ? 'bg-[#1877F2]/80 text-white cursor-wait'

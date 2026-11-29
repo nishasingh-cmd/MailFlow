@@ -1,84 +1,23 @@
-import { PrismaClient, CampaignStatus, QueueJobStatus, Prisma } from '@prisma/client';
+import { CampaignStatus, QueueJobStatus, Prisma } from '@prisma/client';
+import { prisma } from '../../config/db';
 import { personalizeText } from '../../utils/personalization';
 import { SmtpService } from '../smtp/smtp.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { WhatsappGeneratorService } from '../whatsapp/whatsapp-generator.service';
+import { WhatsappProviderFactory, WhatsappNotConnectedError } from '../whatsapp/whatsapp-provider';
+import { isMockWhatsappEnabled } from '../../config/env';
 import { TrackingService } from '../tracking/tracking.service';
+import { findCampaignDraft, isSyntheticEmail, toEmailHtml } from './campaign-content';
 
-const prisma = new PrismaClient();
-
-function normalizeTemplateName(name?: string | null): string {
-  if (!name) return 'cold_outreach';
-  const clean = name.toLowerCase().replace(/[^a-z]/g, '');
-  if (clean.includes('follow')) return 'follow_up';
-  if (clean.includes('partner')) return 'partnership';
-  if (clean.includes('demo')) return 'product_demo';
-  if (clean.includes('custom')) return 'custom_template';
-  return 'cold_outreach';
-}
-
-interface LeadWithDrafts {
-  company?: string | null;
-  industry?: string | null;
-  companyRef?: { name?: string | null; industry?: string | null } | null;
-  research?: { industry?: string | null; summary?: string | null } | null;
-  emailDrafts?: Array<{
-    template?: string | null;
-    subject?: string | null;
-    body?: string | null;
-  }>;
-}
-
-function resolveCampaignEmailContent(
-  campaignTemplateId: string | null | undefined,
-  lead: LeadWithDrafts
-): { subject: string; body: string } {
-  const normCampaign = normalizeTemplateName(campaignTemplateId);
-
-  // 1. If lead has drafts, check if any draft matches the current campaign template
-  if (Array.isArray(lead.emailDrafts) && lead.emailDrafts.length > 0) {
-    const matchingDraft = lead.emailDrafts.find(
-      (d) => normalizeTemplateName(d.template) === normCampaign
+export class MissingEmailDraftsError extends Error {
+  constructor(public leadNames: string[]) {
+    const shown = leadNames.slice(0, 5).join(', ');
+    const more = leadNames.length > 5 ? ` and ${leadNames.length - 5} more` : '';
+    super(
+      `${leadNames.length} lead(s) have no saved email draft for this campaign's template (${shown}${more}). ` +
+        'Generate and save a draft for each lead before launching — MailFlow never sends unreviewed generic emails.'
     );
-    if (matchingDraft && matchingDraft.subject && matchingDraft.body) {
-      return {
-        subject: matchingDraft.subject,
-        body: matchingDraft.body,
-      };
-    }
-  }
-
-  const company = lead.company || lead.companyRef?.name || 'your company';
-  const industry =
-    lead.research?.industry || lead.companyRef?.industry || lead.industry || 'your industry';
-
-  switch (normCampaign) {
-    case 'follow_up':
-      return {
-        subject: `Thoughts for ${company}`,
-        body: `Hi {{firstName}},\n\nCircling back on my previous note regarding ${company}'s outreach workflow in ${industry}.\n\nMailFlow helps teams streamline prospect research and keep communication personalized without manual bottlenecks.\n\nWould you be open to a brief 10-minute check-in sometime this week?\n\nBest regards,\nMailFlow Team`,
-      };
-    case 'partnership':
-      return {
-        subject: `Strategic collaboration idea between MailFlow and ${company}`,
-        body: `Hi {{firstName}},\n\nGiven ${company}'s standing in ${industry}, I wanted to reach out regarding a potential mutual partnership.\n\nOur platform empowers teams to combine AI-driven prospect intelligence and omni-channel automation into a unified workflow.\n\nWould you or your team be open to exploring potential synergies over a brief introductory chat?\n\nBest regards,\nMailFlow Team`,
-      };
-    case 'product_demo':
-      return {
-        subject: `10-minute interactive walkthrough for ${company}`,
-        body: `Hi {{firstName}},\n\nI noticed ${company}'s work in ${industry} and wanted to reach out regarding your outreach workflow.\n\nI have assembled a brief live walkthrough demonstrating how MailFlow solves this by unifying lead enrichment, email generation, and multi-channel outreach for ${company}.\n\nWould you be open to a brief 10-minute preview to see if this aligns with your workflow?\n\nBest regards,\nMailFlow Team`,
-      };
-    case 'custom_template':
-      return {
-        subject: `Tailored outreach initiative for ${company}`,
-        body: `Hi {{firstName}},\n\nReaching out specifically regarding ${company}'s strategic initiatives in ${industry}.\n\nMailFlow adapts directly to your custom instructions, producing bespoke messaging tuned to your business profile.\n\nLet me know if you would be interested in reviewing how we can tailor this for your goals.\n\nBest regards,\nMailFlow Team`,
-      };
-    case 'cold_outreach':
-    default:
-      return {
-        subject: `Quick idea regarding ${company}'s growth pipeline`,
-        body: `Hi {{firstName}},\n\nI came across ${company}'s work in ${industry} and wanted to reach out directly.\n\nMailFlow helps teams research leads and create personalized outreach faster from a single workflow.\n\nWould you be open to a brief 10-minute chat to explore if this fits ${company}'s current workflow?\n\nBest regards,\nMailFlow Team`,
-      };
+    this.name = 'MissingEmailDraftsError';
   }
 }
 
@@ -127,10 +66,18 @@ export class DeliveryService {
       : campaign.campaignLeads[0];
 
     const lead = selectedCl.lead;
-    const rawContent = resolveCampaignEmailContent(campaign.templateId, lead);
+    const draft = findCampaignDraft(campaign.templateId, lead.emailDrafts);
 
-    const personalizedSubject = personalizeText(rawContent.subject, lead);
-    const personalizedBody = personalizeText(rawContent.body, lead);
+    // No generic fallback content: show an explicit notice instead of a fake email.
+    const personalizedSubject = draft ? personalizeText(draft.subject, lead) : '';
+    const personalizedBody = draft
+      ? personalizeText(draft.body, lead)
+      : 'No saved email draft for this lead yet. Generate and save a draft in the Email Generator before launching this campaign.';
+    const missingDraftCount = campaign.campaignLeads.filter(
+      (cl) =>
+        !isSyntheticEmail(cl.lead.email) &&
+        !findCampaignDraft(campaign.templateId, cl.lead.emailDrafts)
+    ).length;
 
     let whatsappPreview = null;
     const channel = campaign.channel || 'EMAIL';
@@ -161,6 +108,8 @@ export class DeliveryService {
       leads: allLeads,
       subject: personalizedSubject,
       htmlBody: personalizedBody,
+      hasDraft: Boolean(draft),
+      missingDraftCount,
       whatsappPreview,
       totalLeads: campaign._count?.campaignLeads ?? campaign.campaignLeads.length,
     };
@@ -204,7 +153,8 @@ export class DeliveryService {
     const includesEmail = channel === 'EMAIL' || channel === 'EMAIL_AND_WHATSAPP';
     const includesWhatsapp = channel === 'WHATSAPP' || channel === 'EMAIL_AND_WHATSAPP';
 
-    // 2. Verify SMTP credentials if campaign includes Email outreach
+    // 2. Validate everything BEFORE changing campaign status or queueing anything.
+    let newEmailLeads: typeof campaign.campaignLeads = [];
     if (includesEmail) {
       const smtp = await SmtpService.getConfig(userId);
       if (!smtp || !smtp.hasPassword) {
@@ -212,44 +162,77 @@ export class DeliveryService {
           'SMTP configuration missing. Please configure and verify your SMTP settings in Settings before launching email campaigns.'
         );
       }
-    }
 
-    // 3. Update status to QUEUED
-    const speed = options?.speed || campaign.sendingSpeed || 'NORMAL';
-    await prisma.campaign.update({
-      where: { id: campaignId },
-      data: {
-        status: 'QUEUED' as CampaignStatus,
-        sendingSpeed: speed,
-        startedAt: campaign.startedAt || new Date(),
-      },
-    });
-
-    // 4. Enqueue Email queue jobs (if channel includes Email)
-    if (includesEmail) {
       const existingQueueJobs = await prisma.emailQueue.findMany({
         where: { campaignId, userId },
         select: { leadId: true },
       });
       const existingLeadIds = new Set(existingQueueJobs.map((j) => j.leadId));
 
-      const newLeads = campaign.campaignLeads.filter((cl) => !existingLeadIds.has(cl.leadId));
+      // Leads imported without an email carry a synthetic placeholder address — never email them.
+      // Unsubscribed / bounced leads are never emailed.
+      newEmailLeads = campaign.campaignLeads.filter(
+        (cl) =>
+          !existingLeadIds.has(cl.leadId) &&
+          !isSyntheticEmail(cl.lead.email) &&
+          cl.lead.status !== 'UNSUBSCRIBED' &&
+          cl.lead.status !== 'BOUNCED'
+      );
 
-      if (newLeads.length > 0) {
-        const queueEntries = newLeads.map((cl) => {
+      const missingDrafts = newEmailLeads.filter(
+        (cl) => !findCampaignDraft(campaign.templateId, cl.lead.emailDrafts)
+      );
+      if (missingDrafts.length > 0) {
+        throw new MissingEmailDraftsError(missingDrafts.map((cl) => cl.lead.name || cl.lead.email));
+      }
+
+      const hasAnyEmailRecipient = existingLeadIds.size > 0 || newEmailLeads.length > 0;
+      if (!hasAnyEmailRecipient && channel === 'EMAIL') {
+        throw new Error('None of the leads in this campaign have an email address.');
+      }
+    }
+
+    if (includesWhatsapp) {
+      const connected = await WhatsappProviderFactory.isConnected(userId);
+      if (!connected && !isMockWhatsappEnabled()) {
+        throw new WhatsappNotConnectedError();
+      }
+    }
+
+    // 3. Enqueue WhatsApp jobs first: errors propagate to the user (never swallowed) and
+    //    nothing has been queued for email yet. Already-handled leads are skipped (idempotent).
+    const speed = options?.speed || campaign.sendingSpeed || 'NORMAL';
+    let whatsappQueued = 0;
+    if (includesWhatsapp) {
+      await prisma.whatsappQueue.updateMany({
+        where: { campaignId, userId, status: 'CANCELLED' },
+        data: { status: 'PENDING' },
+      });
+      const result = await WhatsappService.enqueueMessages(userId, {
+        campaignId,
+        leadIds: campaign.campaignLeads.map((cl) => cl.leadId),
+        campaignResume: true,
+      });
+      whatsappQueued = result.count;
+    }
+
+    // 4. Enqueue Email jobs from the user-approved drafts.
+    if (includesEmail) {
+      if (newEmailLeads.length > 0) {
+        const queueEntries = newEmailLeads.map((cl) => {
           const lead = cl.lead;
-          const rawContent = resolveCampaignEmailContent(campaign.templateId, lead);
-
-          const subject = personalizeText(rawContent.subject, lead);
-          const htmlBody = personalizeText(rawContent.body, lead);
+          const draft = findCampaignDraft(campaign.templateId, lead.emailDrafts) as {
+            subject: string;
+            body: string;
+          };
 
           return {
             userId,
             campaignId,
             leadId: lead.id,
             recipientEmail: lead.email,
-            subject,
-            htmlBody,
+            subject: personalizeText(draft.subject, lead),
+            htmlBody: toEmailHtml(personalizeText(draft.body, lead)),
             status: 'PENDING' as QueueJobStatus,
             attempts: 0,
             maxRetries: 3,
@@ -268,28 +251,19 @@ export class DeliveryService {
       });
     }
 
-    // 5. Enqueue WhatsApp queue jobs (if channel includes WhatsApp)
-    if (includesWhatsapp) {
-      const leadIds = campaign.campaignLeads.map((cl) => cl.leadId);
-      if (leadIds.length > 0) {
-        await WhatsappService.enqueueMessages(userId, {
-          campaignId,
-          leadIds,
-        }).catch((err) => {
-          console.error(
-            `[DeliveryService] Error enqueuing WhatsApp messages for campaign ${campaignId}:`,
-            err
-          );
-        });
-      }
-    }
-
-    // Update status to SENDING
+    // 5. Everything queued — mark the campaign as sending.
     await prisma.campaign.update({
       where: { id: campaignId },
-      data: { status: 'SENDING' as CampaignStatus },
+      data: {
+        status: 'SENDING' as CampaignStatus,
+        sendingSpeed: speed,
+        startedAt: campaign.startedAt || new Date(),
+      },
     });
 
+    console.log(
+      `[DeliveryService] Campaign ${campaignId} launched | email new=${newEmailLeads.length} | whatsapp queued=${whatsappQueued}`
+    );
     return this.getCampaignProgress(userId, campaignId);
   }
 
@@ -694,8 +668,11 @@ export class DeliveryService {
       throw new Error('LEAD_NOT_FOUND: Recipient lead not found.');
     }
 
-    if (!lead.email) {
+    if (isSyntheticEmail(lead.email)) {
       throw new Error('Lead does not have a valid email address.');
+    }
+    if (lead.status === 'UNSUBSCRIBED') {
+      throw new Error('This lead has unsubscribed from emails.');
     }
 
     // Obtain user SMTP transport
@@ -704,17 +681,16 @@ export class DeliveryService {
 
     const sentTime = new Date();
 
-    // Create initial emailLog record to get log.id for the tracking pixel
+    // Log row first (its id is embedded in the tracking pixel); SENDING until accepted by SMTP.
     const log = await prisma.emailLog.create({
       data: {
         userId,
         leadId: lead.id,
         recipientEmail: lead.email,
         subject: input.subject,
-        status: 'SENT',
+        status: 'SENDING',
         provider: provider,
         retryCount: 0,
-        sentAt: sentTime,
       },
     });
 
@@ -723,33 +699,30 @@ export class DeliveryService {
       const rawHtml = input.body.replace(/\n/g, '<br />');
       const htmlWithTrackedLinks = await TrackingService.wrapLinksInHtml(rawHtml, log.id);
       const trackingPixel = await TrackingService.getTrackingPixelHtml(log.id);
-      const emailHtml = `${htmlWithTrackedLinks}<br/><br/>${trackingPixel}`;
+      const unsubscribe = await TrackingService.getUnsubscribeInfo(lead.id);
+      const emailHtml = `${htmlWithTrackedLinks}${unsubscribe.html}<br/><br/>${trackingPixel}`;
 
       const info = await transporter.sendMail({
         from: `"${fromName}" <${fromEmail}>`,
         to: lead.email,
         subject: input.subject,
         html: emailHtml,
-        text: input.body,
+        text: `${input.body}${unsubscribe.text}`,
+        headers: unsubscribe.headers,
       });
 
       const messageId = info?.messageId || null;
 
-      if (messageId) {
-        await prisma.emailLog
-          .update({
-            where: { id: log.id },
-            data: { messageId },
-          })
-          .catch(() => {});
-      }
+      await prisma.emailLog
+        .update({
+          where: { id: log.id },
+          data: { status: 'SENT', messageId, sentAt: new Date() },
+        })
+        .catch(() => {});
 
       // Update lead status to CONTACTED
       await prisma.lead
-        .update({
-          where: { id: lead.id },
-          data: { status: 'CONTACTED' },
-        })
+        .updateMany({ where: { id: lead.id, status: 'NEW' }, data: { status: 'CONTACTED' } })
         .catch(() => {});
 
       // Mark any pending/saved draft for this lead as SENT

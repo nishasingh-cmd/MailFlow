@@ -165,7 +165,9 @@ function loadFacebookSDK(appId: string, graphVersion: string): Promise<void> {
 
 export type OnboardingNumberType = 'new' | 'active';
 
-export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) => void) {
+export function useMetaEmbeddedSignup(
+  onSuccess?: (config: WhatsappConfigData, warnings: string[]) => void
+) {
   const [state, setState] = useState<EmbeddedSignupState>({
     status: 'idle',
     error: null,
@@ -179,7 +181,7 @@ export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) =
   }, []);
 
   const launch = useCallback(
-    async (onboardingType: OnboardingNumberType = 'new') => {
+    async (onboardingType: OnboardingNumberType = 'new', pin?: string) => {
       if (processingRef.current) return;
       processingRef.current = true;
 
@@ -210,8 +212,12 @@ export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) =
 
         try {
           await loadFacebookSDK(appId, graphApiVersion);
-        } catch {
-          setStatus('error', 'Failed to load Facebook SDK. Please check your internet connection.');
+        } catch (sdkErr) {
+          setStatus(
+            'error',
+            (sdkErr as Error)?.message ||
+              'Failed to load Facebook SDK. Please check your internet connection.'
+          );
           return;
         }
 
@@ -219,16 +225,26 @@ export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) =
 
         let metaWabaId: string | undefined;
         let metaPhoneId: string | undefined;
+        // Set when Meta's session-info event reports the user cancelled or an error occurred.
+        let sessionProblem: string | undefined;
 
         const messageHandler = (event: MessageEvent) => {
           if (event.origin && event.origin.includes('facebook.com')) {
             try {
               const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
-              if (data?.type === 'WA_EMBEDDED_SIGNUP' || data?.event === 'WA_EMBEDDED_SIGNUP') {
+              if (data?.type === 'WA_EMBEDDED_SIGNUP') {
                 const info = data.data || data.event_data;
-                if (info) {
-                  metaWabaId = info.waba_id || info.wabaId;
-                  metaPhoneId = info.phone_number_id || info.phoneNumberId;
+                const event = String(data.event || '');
+                if (event === 'CANCEL') {
+                  sessionProblem = info?.current_step
+                    ? `Signup was closed at step "${info.current_step}". Please try again.`
+                    : 'Signup was cancelled. Please try again.';
+                } else if (event === 'ERROR') {
+                  sessionProblem = info?.error_message || 'Meta reported an error during signup.';
+                } else if (info) {
+                  // FINISH, FINISH_ONLY_WABA, FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING, …
+                  metaWabaId = info.waba_id || info.wabaId || metaWabaId;
+                  metaPhoneId = info.phone_number_id || info.phoneNumberId || metaPhoneId;
                 }
               }
             } catch {
@@ -255,6 +271,8 @@ export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) =
                         wabaId: metaWabaId,
                         phoneNumberId: metaPhoneId,
                         redirectUri: window.location.href,
+                        onboardingType,
+                        ...(onboardingType === 'new' && pin ? { pin } : {}),
                       });
 
                       setState({
@@ -263,7 +281,7 @@ export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) =
                         config: result.config,
                       });
 
-                      onSuccess?.(result.config);
+                      onSuccess?.(result.config, result.warnings);
                       resolve();
                     } else if (response.status === 'not_authorized') {
                       reject(
@@ -272,7 +290,9 @@ export function useMetaEmbeddedSignup(onSuccess?: (config: WhatsappConfigData) =
                         )
                       );
                     } else {
-                      reject(new Error('Connection cancelled. Please try again.'));
+                      reject(
+                        new Error(sessionProblem || 'Connection cancelled. Please try again.')
+                      );
                     }
                   } catch (callbackErr: unknown) {
                     const axiosErr = callbackErr as {

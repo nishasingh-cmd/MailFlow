@@ -49,13 +49,16 @@ export class WhatsappOnboardingController {
   static async handleCallback(req: AuthenticatedRequest, res: Response): Promise<void> {
     try {
       const userId = req.user!.userId;
-      const { code, accessToken, wabaId, phoneNumberId, redirectUri } = req.body as {
-        code?: string;
-        accessToken?: string;
-        wabaId?: string;
-        phoneNumberId?: string;
-        redirectUri?: string;
-      };
+      const { code, accessToken, wabaId, phoneNumberId, redirectUri, onboardingType, pin } =
+        req.body as {
+          code?: string;
+          accessToken?: string;
+          wabaId?: string;
+          phoneNumberId?: string;
+          redirectUri?: string;
+          onboardingType?: 'new' | 'active';
+          pin?: string;
+        };
 
       if (!code && !accessToken) {
         res.status(400).json({
@@ -64,20 +67,28 @@ export class WhatsappOnboardingController {
         });
         return;
       }
+      if (pin !== undefined && pin !== '' && !/^\d{6}$/.test(String(pin))) {
+        res.status(400).json({ success: false, error: 'The PIN must be exactly 6 digits.' });
+        return;
+      }
 
-      const config = await WhatsappOnboardingService.handleCallback(
+      // The PIN is used once for Meta registration and is never stored or logged.
+      const { config, warnings } = await WhatsappOnboardingService.handleCallback(
         userId,
         code,
         accessToken,
         wabaId,
         phoneNumberId,
-        redirectUri
+        redirectUri,
+        { onboardingType, pin: pin ? String(pin) : undefined }
       );
 
       res.status(200).json({
         success: true,
-        message: '✅ WhatsApp Business connected successfully!',
-        data: { config },
+        message: warnings.length
+          ? 'WhatsApp Business connected — action needed (see warnings).'
+          : '✅ WhatsApp Business connected successfully!',
+        data: { config, warnings },
       });
     } catch (error: unknown) {
       const err = error as Error;

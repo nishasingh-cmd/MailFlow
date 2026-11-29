@@ -1,9 +1,8 @@
-import { PrismaClient } from '@prisma/client';
 import nodemailer from 'nodemailer';
 import { SaveSmtpInput, TestSmtpInput } from './smtp.validation';
 import { encryptText, decryptText } from '../../utils/crypto';
 
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 export class SmtpService {
   /**

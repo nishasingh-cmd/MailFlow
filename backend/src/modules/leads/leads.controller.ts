@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../../middleware/auth.middleware';
 import { LeadsService } from './leads.service';
+import { firstZodMessage } from '../../utils/zod-error';
 import {
   createLeadSchema,
   updateLeadSchema,
@@ -64,7 +65,7 @@ export class LeadsController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid mapping payload' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid mapping payload' });
         return;
       }
       console.error('[leads.controller] Validate mapping error:', error);
@@ -85,7 +86,7 @@ export class LeadsController {
     } catch (error: unknown) {
       const err = error as { name?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid import payload' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid import payload' });
         return;
       }
       console.error('[leads.controller] Import leads error:', error);
@@ -106,7 +107,7 @@ export class LeadsController {
     } catch (error: unknown) {
       const err = error as { name?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid search query' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid search query' });
         return;
       }
       console.error('[leads.controller] Get leads error:', error);
@@ -147,7 +148,7 @@ export class LeadsController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid lead details' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid lead details' });
         return;
       }
       if (err.message === 'DUPLICATE_LEAD_EMAIL') {
@@ -173,7 +174,7 @@ export class LeadsController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid update data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid update data' });
         return;
       }
       if (err.message === 'LEAD_NOT_FOUND') {
@@ -223,7 +224,7 @@ export class LeadsController {
     } catch (error: unknown) {
       const err = error as { name?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid bulk delete payload' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid bulk delete payload' });
         return;
       }
       console.error('[leads.controller] Bulk delete error:', error);

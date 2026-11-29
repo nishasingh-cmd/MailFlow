@@ -246,8 +246,16 @@ export class AuthService {
     });
     console.log('[Auth] Reset token generated');
 
-    // 4. Send real password reset email via SMTP
-    await SystemMailService.sendPasswordResetEmail(user.email, user.name, rawToken, user.id);
+    // 4. Send password reset email. Delivery failures are logged server-side but the response
+    //    stays identical to the unregistered-email case to prevent account enumeration.
+    try {
+      await SystemMailService.sendPasswordResetEmail(user.email, user.name, rawToken, user.id);
+    } catch (error) {
+      console.error(
+        '[Auth] Password reset email could not be delivered:',
+        (error as Error).message
+      );
+    }
 
     return {
       message: 'If an account exists for this email, a password reset link has been sent.',
@@ -306,67 +314,6 @@ export class AuthService {
     );
 
     return { message: 'Password has been reset successfully.' };
-  }
-
-  static async verifyEmail(token: string): Promise<VerifyEmailResponse> {
-    if (!token || !token.trim()) {
-      console.warn('[Auth] Verification token invalid');
-      throw new Error('INVALID_TOKEN');
-    }
-
-    const tokenHash = crypto.createHash('sha256').update(token.trim()).digest('hex');
-
-    const tokenRecord = await prisma.emailVerificationToken.findUnique({
-      where: { tokenHash },
-      include: { user: true },
-    });
-
-    if (!tokenRecord) {
-      console.warn('[Auth] Verification token invalid');
-      throw new Error('INVALID_TOKEN');
-    }
-
-    if (tokenRecord.usedAt !== null) {
-      return {
-        success: true,
-        message: 'Your email has already been verified.',
-        code: 'ALREADY_VERIFIED',
-      };
-    }
-
-    if (new Date() > tokenRecord.expiresAt) {
-      console.warn('[Auth] Verification token expired');
-      throw new Error('TOKEN_EXPIRED');
-    }
-
-    const user = tokenRecord.user;
-    if (!user) {
-      throw new Error('USER_NOT_FOUND');
-    }
-
-    await prisma.$transaction([
-      prisma.user.update({
-        where: { id: user.id },
-        data: {
-          emailVerified: true,
-          accountStatus: 'ACTIVE',
-        },
-      }),
-      prisma.emailVerificationToken.update({
-        where: { id: tokenRecord.id },
-        data: {
-          usedAt: new Date(),
-        },
-      }),
-    ]);
-
-    console.log(`[Auth] Email verification successful userId=${user.id}`);
-
-    return {
-      success: true,
-      message: 'Email verified successfully! Your MailFlow account is now active.',
-      code: 'SUCCESS',
-    };
   }
 
   static async verifyCode(email: string, rawCode: string): Promise<VerifyEmailResponse> {

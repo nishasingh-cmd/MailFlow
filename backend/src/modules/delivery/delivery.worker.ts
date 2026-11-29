@@ -1,8 +1,9 @@
-import { PrismaClient, CampaignStatus, QueueJobStatus } from '@prisma/client';
+import { CampaignStatus, QueueJobStatus } from '@prisma/client';
+import { prisma } from '../../config/db';
 import { SmtpService } from '../smtp/smtp.service';
 import { TrackingService } from '../tracking/tracking.service';
-
-const prisma = new PrismaClient();
+import { htmlToText } from './campaign-content';
+import { recoverStuckJobs } from './stuck-jobs';
 
 export class DeliveryWorker {
   private static isRunning = false;
@@ -19,11 +20,20 @@ export class DeliveryWorker {
 
     this.timerId = setInterval(async () => {
       try {
+        await this.recoverStuckJobsPeriodically();
         await this.processQueueBatch();
       } catch (error) {
         console.error('[DeliveryWorker] Worker loop error:', error);
       }
     }, intervalMs);
+  }
+
+  private static lastStuckCheck = 0;
+  /** Once a minute: fail jobs (email + WhatsApp) left PROCESSING by a crash/restart. */
+  private static async recoverStuckJobsPeriodically() {
+    if (Date.now() - this.lastStuckCheck < 60_000) return;
+    this.lastStuckCheck = Date.now();
+    await recoverStuckJobs();
   }
 
   /**
@@ -138,8 +148,12 @@ export class DeliveryWorker {
             data: { lastSentEmail: job.recipientEmail },
           });
 
+          // The log row is created first (its id is embedded in the tracking pixel / links)
+          // with a transient SENDING status. It becomes SENT only after the SMTP server accepts
+          // the message, and is removed if the send attempt fails — no phantom "SENT" rows.
+          let pendingLogId: string | null = null;
+          let info: { messageId?: string } | undefined;
           try {
-            // Create emailLog first to obtain log.id for the tracking pixel
             const log = await prisma.emailLog.create({
               data: {
                 userId: job.userId,
@@ -148,58 +162,33 @@ export class DeliveryWorker {
                 queueId: job.id,
                 recipientEmail: job.recipientEmail,
                 subject: job.subject,
-                status: 'SENT',
+                status: 'SENDING',
                 provider: provider,
                 retryCount: attempts - 1,
-                sentAt: new Date(),
               },
             });
+            pendingLogId = log.id;
 
             const htmlWithTrackedLinks = await TrackingService.wrapLinksInHtml(
               job.htmlBody,
               log.id
             );
             const trackingPixel = await TrackingService.getTrackingPixelHtml(log.id);
-            const htmlWithPixel = `${htmlWithTrackedLinks}<br/><br/>${trackingPixel}`;
+            const unsubscribe = await TrackingService.getUnsubscribeInfo(job.leadId);
+            const htmlWithPixel = `${htmlWithTrackedLinks}${unsubscribe.html}<br/><br/>${trackingPixel}`;
 
-            const info = await transporter.sendMail({
+            info = await transporter.sendMail({
               from: `"${fromName}" <${fromEmail}>`,
               to: job.recipientEmail,
               subject: job.subject,
               html: htmlWithPixel,
-              text: job.htmlBody.replace(/<[^>]*>?/gm, ''),
+              text: `${htmlToText(job.htmlBody)}${unsubscribe.text}`,
+              headers: unsubscribe.headers,
             });
-
-            const sentTime = new Date();
-            const messageId = info?.messageId || null;
-
-            // Mark job as SENT
-            await prisma.emailQueue.update({
-              where: { id: job.id },
-              data: {
-                status: 'SENT' as QueueJobStatus,
-                sentAt: sentTime,
-                messageId,
-              },
-            });
-
-            if (messageId) {
-              await prisma.emailLog
-                .update({
-                  where: { id: log.id },
-                  data: { messageId, sentAt: sentTime },
-                })
-                .catch(() => {});
-            }
-
-            // Update Lead status to CONTACTED
-            await prisma.lead
-              .update({
-                where: { id: job.leadId },
-                data: { status: 'CONTACTED' },
-              })
-              .catch(() => {});
           } catch (sendError: unknown) {
+            if (pendingLogId) {
+              await prisma.emailLog.delete({ where: { id: pendingLogId } }).catch(() => {});
+            }
             const err = sendError as { message?: string };
             const errorMessage = err.message || 'Email delivery failed';
             console.error(
@@ -246,6 +235,32 @@ export class DeliveryWorker {
                 },
               });
             }
+            continue;
+          }
+
+          // Sent successfully. Bookkeeping failures below must NOT trigger a re-send.
+          try {
+            const sentTime = new Date();
+            const messageId = info?.messageId || null;
+            await prisma.emailQueue.update({
+              where: { id: job.id },
+              data: { status: 'SENT' as QueueJobStatus, sentAt: sentTime, messageId },
+            });
+            await prisma.emailLog.update({
+              where: { id: pendingLogId as string },
+              data: { status: 'SENT', messageId, sentAt: sentTime },
+            });
+            await prisma.lead
+              .updateMany({
+                where: { id: job.leadId, status: 'NEW' },
+                data: { status: 'CONTACTED' },
+              })
+              .catch(() => {});
+          } catch (bookkeepingError) {
+            console.error(
+              `[DeliveryWorker] Job ${job.id} was SENT but status bookkeeping failed:`,
+              (bookkeepingError as Error).message
+            );
           }
         }
 

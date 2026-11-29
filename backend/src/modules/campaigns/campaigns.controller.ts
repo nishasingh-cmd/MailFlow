@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import { AuthenticatedRequest } from '../../middleware/auth.middleware';
 import { CampaignsService } from './campaigns.service';
+import { firstZodMessage } from '../../utils/zod-error';
 import {
   createCampaignSchema,
   updateCampaignSchema,
@@ -20,7 +21,7 @@ export class CampaignsController {
     } catch (error: unknown) {
       const err = error as { name?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid campaign data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid campaign data' });
         return;
       }
       console.error('[campaigns.controller] Create error:', error);
@@ -40,7 +41,7 @@ export class CampaignsController {
     } catch (error: unknown) {
       const err = error as { name?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid query parameters' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid query parameters' });
         return;
       }
       console.error('[campaigns.controller] List error:', error);
@@ -105,7 +106,7 @@ export class CampaignsController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid update data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid update data' });
         return;
       }
       if (err.message === 'CAMPAIGN_NOT_FOUND') {

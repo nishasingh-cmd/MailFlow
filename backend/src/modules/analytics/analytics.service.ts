@@ -1,7 +1,7 @@
-import { PrismaClient, Prisma, CampaignStatus } from '@prisma/client';
+import { Prisma, CampaignStatus } from '@prisma/client';
 import { AnalyticsFilterInput, AnalyticsOverviewResponse } from '@mailflow/shared';
 
-const prisma = new PrismaClient();
+import { prisma } from '../../config/db';
 
 export class AnalyticsService {
   /**
@@ -166,8 +166,10 @@ export class AnalyticsService {
       prisma.lead.count({ where: prevLeadWhere }),
       prisma.campaign.count({ where: campaignWhere }),
       prisma.campaign.count({ where: prevCampaignWhere }),
-      prisma.emailLog.count({ where: { ...emailLogWhere, status: 'SENT' } }),
-      prisma.emailLog.count({ where: { ...prevEmailLogWhere, status: 'SENT' } }),
+      prisma.emailLog.count({ where: { ...emailLogWhere, status: { in: ['SENT', 'OPENED'] } } }),
+      prisma.emailLog.count({
+        where: { ...prevEmailLogWhere, status: { in: ['SENT', 'OPENED'] } },
+      }),
       prisma.emailLog.count({ where: { ...emailLogWhere, status: 'FAILED' } }),
       prisma.emailQueue.count({
         where: {
@@ -293,7 +295,9 @@ export class AnalyticsService {
     // ── Campaign Performance Construction ─────────────────────────────────────────
     const campaignPerformance: AnalyticsOverviewResponse['campaignPerformance'] =
       userCampaignsWithLogs.map((camp) => {
-        const campEmailsSent = camp.emailLogs.filter((l) => l.status === 'SENT').length;
+        const campEmailsSent = camp.emailLogs.filter(
+          (l) => l.status === 'SENT' || l.status === 'OPENED'
+        ).length;
         const campEmailsFailed = camp.emailLogs.filter((l) => l.status === 'FAILED').length;
         const campWaSent = camp.whatsappLogs.filter((l) =>
           ['SENT', 'DELIVERED', 'READ'].includes(l.status)

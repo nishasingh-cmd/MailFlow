@@ -1,7 +1,18 @@
 import nodemailer from 'nodemailer';
-import { prisma } from '../config/db';
 import { env } from '../config/env';
-import { decryptText } from '../utils/crypto';
+function escapeHtml(value: string): string {
+  return value.replace(
+    /[&<>"']/g,
+    (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c] as string
+  );
+}
+
+export class SystemSmtpNotConfiguredError extends Error {
+  constructor() {
+    super('System email (SMTP_HOST / SMTP_USER / SMTP_PASSWORD) is not configured on the server.');
+    this.name = 'SystemSmtpNotConfiguredError';
+  }
+}
 
 export class SystemMailService {
   /**
@@ -17,91 +28,53 @@ export class SystemMailService {
     return `${local[0]}***${local[local.length - 1]}@${domain}`;
   }
 
+  static isConfigured(): boolean {
+    return Boolean(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD);
+  }
+
   /**
-   * Resolve nodemailer transporter:
-   * 1. System environment variables (SMTP_HOST, SMTP_USER, SMTP_PASSWORD)
-   * 2. Or fallback to active SmtpConfig in the database
+   * Development-only fallback when system SMTP is not configured: print the one-time
+   * code / link to the backend console so local sign-up and password reset still work.
+   * Returns true if handled. In production, throws instead (never uses tenant SMTP).
    */
-  static async getTransporter(userId?: string) {
-    // 1. Try system SMTP from environment
-    if (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASSWORD) {
-      const isSecure = env.SMTP_SECURE || env.SMTP_PORT === 465;
-      const transporter = nodemailer.createTransport({
-        host: env.SMTP_HOST,
-        port: env.SMTP_PORT,
-        secure: isSecure,
-        auth: {
-          user: env.SMTP_USER,
-          pass: env.SMTP_PASSWORD,
-        },
-        tls: {
-          rejectUnauthorized: false,
-        },
-        connectionTimeout: 10000,
-        socketTimeout: 15000,
-      });
-
-      return {
-        transporter,
-        fromName: env.SMTP_FROM_NAME || 'MailFlow',
-        fromEmail: env.SMTP_FROM || env.SMTP_USER,
-      };
+  private static handleUnconfigured(kind: string, recipientEmail: string, secret: string): true {
+    if (env.IS_PRODUCTION) {
+      console.error(`[SystemMail] Cannot send ${kind}: system SMTP is not configured.`);
+      throw new SystemSmtpNotConfiguredError();
     }
+    console.warn(
+      `\n[SystemMail][DEV ONLY] System SMTP not configured — ${kind} for ${this.maskEmail(recipientEmail)}:\n  ${secret}\n`
+    );
+    return true;
+  }
 
-    // 2. Query all database SMTP configs to find a working active transport
-    const configs = await prisma.smtpConfig.findMany({
-      orderBy: { updatedAt: 'desc' },
+  /**
+   * System (platform) mail transport — ONLY from backend environment variables.
+   * Tenant SMTP configurations are never used for platform mail (tenant isolation).
+   */
+  static async getTransporter() {
+    if (!this.isConfigured()) throw new SystemSmtpNotConfiguredError();
+    const isSecure = env.SMTP_SECURE || env.SMTP_PORT === 465;
+    const transporter = nodemailer.createTransport({
+      host: env.SMTP_HOST,
+      port: env.SMTP_PORT,
+      secure: isSecure,
+      auth: {
+        user: env.SMTP_USER,
+        pass: env.SMTP_PASSWORD,
+      },
+      tls: {
+        rejectUnauthorized: env.SMTP_TLS_REJECT_UNAUTHORIZED,
+      },
+      connectionTimeout: 10000,
+      socketTimeout: 15000,
     });
 
-    // If userId provided, put user's config first in list
-    if (userId) {
-      const userIndex = configs.findIndex((c) => c.userId === userId);
-      if (userIndex > 0) {
-        const userConfig = configs.splice(userIndex, 1)[0];
-        configs.unshift(userConfig);
-      }
-    }
-
-    for (const smtpConfig of configs) {
-      if (!smtpConfig.password) continue;
-      try {
-        const decryptedPassword = decryptText(smtpConfig.password);
-        const isSecure = smtpConfig.encryption === 'SSL' || smtpConfig.port === 465;
-        const transporter = nodemailer.createTransport({
-          host: smtpConfig.host,
-          port: smtpConfig.port,
-          secure: isSecure,
-          auth: {
-            user: smtpConfig.username,
-            pass: decryptedPassword,
-          },
-          tls: {
-            rejectUnauthorized: false,
-          },
-          connectionTimeout: 8000,
-          socketTimeout: 10000,
-        });
-
-        // Verify transporter credentials
-        await transporter.verify();
-
-        return {
-          transporter,
-          fromName: smtpConfig.fromName || 'MailFlow',
-          fromEmail: smtpConfig.fromEmail || smtpConfig.username,
-        };
-      } catch (err: unknown) {
-        const verifyErr = err as Error;
-        console.warn(
-          `[SystemMail] SmtpConfig ${smtpConfig.id} (${smtpConfig.username}) verification failed: ${verifyErr.message}. Trying next available configuration...`
-        );
-        continue;
-      }
-    }
-
-    throw new Error(
-      'SMTP email delivery is not configured or working. Please configure SMTP settings in backend environment or Settings -> Email Providers.'
-    );
+    return {
+      transporter,
+      fromName: env.SMTP_FROM_NAME || 'MailFlow',
+      fromEmail: env.SMTP_FROM || env.SMTP_USER,
+    };
   }
 
   /**
@@ -111,16 +84,21 @@ export class SystemMailService {
     recipientEmail: string,
     recipientName: string,
     rawToken: string,
-    userId?: string
+    _userId?: string
   ): Promise<void> {
     const masked = this.maskEmail(recipientEmail);
     console.log(`[Auth] Password reset email dispatch initiated for: ${masked}`);
 
     const resetUrl = `${env.FRONTEND_URL}/reset-password?token=${encodeURIComponent(rawToken)}`;
-    const displayName = recipientName ? recipientName.split(' ')[0] : 'there';
+    const displayName = escapeHtml(recipientName ? recipientName.split(' ')[0] : 'there');
+
+    if (!this.isConfigured()) {
+      this.handleUnconfigured('password reset link', recipientEmail, resetUrl);
+      return;
+    }
 
     try {
-      const { transporter, fromName, fromEmail } = await this.getTransporter(userId);
+      const { transporter, fromName, fromEmail } = await this.getTransporter();
 
       const htmlContent = `
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -273,15 +251,20 @@ If you did not request this, you can safely ignore this email.
     recipientEmail: string,
     recipientName: string,
     rawCode: string,
-    userId?: string
+    _userId?: string
   ): Promise<void> {
     const masked = this.maskEmail(recipientEmail);
     console.log(`[Auth] Verification code email dispatch initiated for: ${masked}`);
 
-    const displayName = recipientName ? recipientName.split(' ')[0] : 'there';
+    const displayName = escapeHtml(recipientName ? recipientName.split(' ')[0] : 'there');
+
+    if (!this.isConfigured()) {
+      this.handleUnconfigured('verification code', recipientEmail, rawCode);
+      return;
+    }
 
     try {
-      const { transporter, fromName, fromEmail } = await this.getTransporter(userId);
+      const { transporter, fromName, fromEmail } = await this.getTransporter();
 
       const htmlContent = `
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">

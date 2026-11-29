@@ -19,7 +19,7 @@ out/
 *.js.map
 
 # Prisma
-backend/prisma/migrations/
+# Migrations ARE tracked (schema history must be reproducible)
 
 # Logs
 logs/

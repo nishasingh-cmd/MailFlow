@@ -61,3 +61,21 @@ export const resendVerificationRateLimiter = createRateLimiter({
   max: 3, // max 3 requests per 60s per client/email
   message: 'Too many verification email requests. Please wait a minute before trying again.',
 });
+
+export const loginRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10, // per IP + email
+  message: 'Too many login attempts. Please try again after 15 minutes.',
+});
+
+export const registerRateLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 10, // per IP + email
+  message: 'Too many sign-up attempts. Please try again later.',
+});
+
+export const verifyCodeRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10, // per IP + email, on top of the 5-attempts-per-code limit
+  message: 'Too many verification attempts. Please wait 15 minutes and request a new code.',
+});

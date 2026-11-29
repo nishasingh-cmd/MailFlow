@@ -15,11 +15,9 @@
  *  - Encrypt before DB write; decrypt only inside this service for API calls
  *  - Never return raw token in any response
  */
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../config/db';
 import { encrypt, decrypt } from '../../utils/crypto';
-import { env } from '../../config/env';
-
-const prisma = new PrismaClient();
+import { env, publicWebhookUrl } from '../../config/env';
 
 // ─── Meta API response types ──────────────────────────────────────────────────
 
@@ -35,6 +33,7 @@ interface MetaPhoneNumberResponse {
   verified_name?: string;
   quality_rating?: string;
   status?: string;
+  platform_type?: string;
   error?: { message?: string; code?: number };
 }
 
@@ -66,7 +65,10 @@ export interface WhatsappConfigSnapshot {
 
 // ─── Helper: build normalised snapshot from Prisma record ────────────────────
 
-function buildSnapshot(wa: Record<string, unknown> | null, userId: string): WhatsappConfigSnapshot {
+function buildSnapshot(
+  wa: Record<string, unknown> | null,
+  _userId: string
+): WhatsappConfigSnapshot {
   if (!wa) {
     return {
       provider: 'MOCK',
@@ -78,7 +80,7 @@ function buildSnapshot(wa: Record<string, unknown> | null, userId: string): What
       webhookVerifyToken: 'mailflow_verify_token',
       hasAppSecret: false,
       graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION || 'v25.0',
-      webhookUrl: `https://api.mailflow.io/v1/webhooks/whatsapp/${userId}`,
+      webhookUrl: publicWebhookUrl(),
       status: 'MOCK_ACTIVE',
       errorMessage: null,
       lastTestedAt: null,
@@ -98,8 +100,7 @@ function buildSnapshot(wa: Record<string, unknown> | null, userId: string): What
     hasAppSecret: Boolean(wa.appSecret),
     graphApiVersion:
       (wa.graphApiVersion as string | null) ?? env.WHATSAPP_GRAPH_API_VERSION ?? 'v25.0',
-    webhookUrl:
-      (wa.webhookUrl as string | null) ?? `https://api.mailflow.io/v1/webhooks/whatsapp/${userId}`,
+    webhookUrl: publicWebhookUrl(),
     status: (wa.status as 'MOCK_ACTIVE' | 'CONNECTED' | 'DISCONNECTED' | 'FAILED') ?? 'MOCK_ACTIVE',
     errorMessage: (wa.errorMessage as string | null) ?? null,
     lastTestedAt: wa.lastTestedAt ? new Date(wa.lastTestedAt as string).toISOString() : null,
@@ -182,9 +183,10 @@ async function fetchPhoneNumberDetails(
   displayPhone: string | null;
   verifiedName: string | null;
   qualityRating: string | null;
+  platformType: string | null; // 'CLOUD_API' once registered for Cloud API
 }> {
   const graphVersion = env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
-  const url = `https://graph.facebook.com/${graphVersion}/${phoneNumberId}?fields=id,display_phone_number,verified_name,quality_rating,status`;
+  const url = `https://graph.facebook.com/${graphVersion}/${phoneNumberId}?fields=id,display_phone_number,verified_name,quality_rating,status,platform_type`;
 
   const response = await fetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
@@ -219,6 +221,7 @@ async function fetchPhoneNumberDetails(
     displayPhone: resData.display_phone_number ?? null,
     verifiedName: resData.verified_name ?? null,
     qualityRating: resData.quality_rating ?? null,
+    platformType: resData.platform_type ?? null,
   };
 }
 
@@ -246,6 +249,195 @@ async function fetchWabaDetails(
   }
 
   return { name: resData.name ?? null };
+}
+
+// ─── Helper: inspect a token via Meta debug_token (app access token) ─────────
+
+export interface TokenDebugInfo {
+  isValid: boolean;
+  type: string | null; // e.g. USER, SYSTEM_USER, PAGE
+  expiresAt: Date | null; // null = never expires
+  wabaIds: string[]; // WABAs granted to this token via granular scopes
+}
+
+async function debugAccessToken(accessToken: string): Promise<TokenDebugInfo | null> {
+  if (!env.WHATSAPP_APP_ID || !env.WHATSAPP_APP_SECRET) return null;
+  const graphVersion = env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
+  const params = new URLSearchParams({
+    input_token: accessToken,
+    access_token: `${env.WHATSAPP_APP_ID}|${env.WHATSAPP_APP_SECRET}`,
+  });
+  try {
+    const response = await fetch(
+      `https://graph.facebook.com/${graphVersion}/debug_token?${params}`
+    );
+    const body = (await response.json()) as {
+      data?: {
+        is_valid?: boolean;
+        type?: string;
+        expires_at?: number;
+        granular_scopes?: Array<{ scope: string; target_ids?: string[] }>;
+      };
+    };
+    const data = body.data;
+    if (!response.ok || !data) return null;
+    const wabaIds = new Set<string>();
+    for (const g of data.granular_scopes || []) {
+      if (g.scope.startsWith('whatsapp_business'))
+        (g.target_ids || []).forEach((id) => wabaIds.add(id));
+    }
+    return {
+      isValid: Boolean(data.is_valid),
+      type: data.type ?? null,
+      expiresAt: data.expires_at ? new Date(data.expires_at * 1000) : null,
+      wabaIds: [...wabaIds],
+    };
+  } catch (err) {
+    console.warn('[WhatsappOnboardingService] debug_token lookup failed:', (err as Error).message);
+    return null;
+  }
+}
+
+async function listWabaPhoneNumbers(
+  wabaId: string,
+  accessToken: string
+): Promise<Array<{ id: string; display_phone_number?: string }>> {
+  const graphVersion = env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
+  const response = await fetch(
+    `https://graph.facebook.com/${graphVersion}/${wabaId}/phone_numbers?fields=id,display_phone_number`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+  const body = (await response.json()) as {
+    data?: Array<{ id: string; display_phone_number?: string }>;
+  };
+  return response.ok ? body.data || [] : [];
+}
+
+/**
+ * Resolve the tenant's WABA ID and phone number ID strictly from the signup event or from
+ * the tenant's own token. Never falls back to platform (env) IDs.
+ */
+async function resolveTenantWhatsappIds(
+  accessToken: string,
+  wabaId?: string,
+  phoneNumberId?: string
+): Promise<{ wabaId: string | null; phoneNumberId: string; tokenInfo: TokenDebugInfo | null }> {
+  const tokenInfo = await debugAccessToken(accessToken);
+  let resolvedWaba = wabaId?.trim() || null;
+  let resolvedPhone = phoneNumberId?.trim() || null;
+
+  if (!resolvedWaba && tokenInfo?.wabaIds.length === 1) {
+    resolvedWaba = tokenInfo.wabaIds[0];
+  }
+  if (!resolvedPhone && resolvedWaba) {
+    const phones = await listWabaPhoneNumbers(resolvedWaba, accessToken);
+    if (phones.length === 1) resolvedPhone = phones[0].id;
+    else if (phones.length > 1) {
+      throw new Error(
+        'Your WhatsApp Business Account has multiple phone numbers. Please reconnect and select the number to use.'
+      );
+    }
+  }
+  if (!resolvedPhone) {
+    throw new Error(
+      'Phone Number ID could not be determined from the signup flow. Please reconnect and ensure a phone number is selected.'
+    );
+  }
+  return { wabaId: resolvedWaba, phoneNumberId: resolvedPhone, tokenInfo };
+}
+
+// ─── Tech Provider post-signup steps ─────────────────────────────────────────
+
+async function graphPost(
+  path: string,
+  accessToken: string,
+  body?: Record<string, unknown>
+): Promise<{ ok: boolean; message?: string }> {
+  const graphVersion = env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
+  try {
+    const response = await fetch(`https://graph.facebook.com/${graphVersion}/${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = (await response.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: { message?: string; error_user_msg?: string };
+    };
+    if (response.ok && data.success !== false) return { ok: true };
+    return {
+      ok: false,
+      message: data.error?.error_user_msg || data.error?.message || `HTTP ${response.status}`,
+    };
+  } catch (err) {
+    return { ok: false, message: (err as Error).message };
+  }
+}
+
+export type OnboardingType = 'new' | 'active';
+
+/** A phone number may belong to only one MailFlow account (inbound routing is per number). */
+async function assertNumberNotOwnedByAnotherTenant(userId: string, phoneNumberId: string) {
+  const other = await prisma.whatsappConfig.findFirst({
+    where: { phoneNumberId, userId: { not: userId }, status: { not: 'DISCONNECTED' } },
+    select: { id: true },
+  });
+  if (other) {
+    throw new Error(
+      'This WhatsApp number is already connected to another MailFlow account. Disconnect it there first.'
+    );
+  }
+}
+
+/**
+ * Steps Meta requires of a Tech Provider after Embedded Signup:
+ *  1. Subscribe this app to the customer's WABA webhooks (POST /{waba}/subscribed_apps).
+ *  2. New numbers only: register the number for Cloud API with the customer's 6-digit PIN
+ *     (POST /{phone}/register). Coexistence (WhatsApp Business App) numbers must NOT be
+ *     registered — that would break the app connection.
+ * Non-fatal: problems are returned as warnings so the user can act on them.
+ */
+async function completeTechProviderSetup(opts: {
+  accessToken: string;
+  wabaId: string | null;
+  phoneNumberId: string;
+  platformType: string | null;
+  onboardingType: OnboardingType;
+  pin?: string;
+}): Promise<string[]> {
+  const warnings: string[] = [];
+
+  if (opts.wabaId) {
+    const sub = await graphPost(`${opts.wabaId}/subscribed_apps`, opts.accessToken);
+    if (!sub.ok) {
+      warnings.push(
+        `Could not subscribe MailFlow to your WhatsApp Business Account webhooks (${sub.message}). Delivery/read receipts and replies will not be received until this succeeds — use "Refresh" to retry.`
+      );
+    }
+  } else {
+    warnings.push(
+      'WhatsApp Business Account ID unknown — webhook subscription skipped. Reconnect to enable delivery receipts and replies.'
+    );
+  }
+
+  if (opts.onboardingType === 'new' && opts.platformType !== 'CLOUD_API') {
+    if (opts.pin) {
+      const reg = await graphPost(`${opts.phoneNumberId}/register`, opts.accessToken, {
+        messaging_product: 'whatsapp',
+        pin: opts.pin,
+      });
+      if (!reg.ok) {
+        warnings.push(
+          `Phone number registration failed (${reg.message}). If the number already has a two-step verification PIN, enter that PIN and reconnect.`
+        );
+      }
+    } else {
+      warnings.push(
+        'This phone number is not yet registered for the WhatsApp Cloud API. Reconnect and enter a 6-digit PIN to finish registration before sending.'
+      );
+    }
+  }
+  return warnings;
 }
 
 // ─── Main Service ─────────────────────────────────────────────────────────────
@@ -321,10 +513,12 @@ export class WhatsappOnboardingService {
     accessToken?: string,
     wabaId?: string,
     phoneNumberId?: string,
-    redirectUri?: string
-  ): Promise<WhatsappConfigSnapshot> {
+    redirectUri?: string,
+    options: { onboardingType?: OnboardingType; pin?: string } = {}
+  ): Promise<{ config: WhatsappConfigSnapshot; warnings: string[] }> {
+    const onboardingType: OnboardingType = options.onboardingType === 'active' ? 'active' : 'new';
     console.log(
-      `[WhatsappOnboardingService] Callback received for user ${userId}. Flow: ${accessToken ? 'direct_token' : 'code_exchange'}`
+      `[WhatsappOnboardingService] Callback received for user ${userId}. Flow: ${accessToken ? 'direct_token' : 'code_exchange'} | onboarding=${onboardingType}`
     );
 
     if (!code && !accessToken) {
@@ -340,15 +534,20 @@ export class WhatsappOnboardingService {
 
     console.log('[WhatsappOnboardingService] Access token resolved. Proceeding with WABA setup...');
 
-    // 2. Determine phone number ID — use provided or fall back to env
-    const resolvedPhoneNumberId = phoneNumberId || env.WHATSAPP_PHONE_NUMBER_ID;
-    const resolvedWabaId = wabaId || env.WHATSAPP_BUSINESS_ACCOUNT_ID;
-
-    if (!resolvedPhoneNumberId) {
-      throw new Error(
-        'Phone Number ID could not be determined from signup flow. Please re-connect and ensure a phone number is selected.'
+    // 2. Determine WABA + phone number ID from the signup event or the tenant's own token
+    //    (never from platform env IDs — that would bind this tenant to the platform's number).
+    const ids = await resolveTenantWhatsappIds(resolvedToken, wabaId, phoneNumberId);
+    const resolvedPhoneNumberId = ids.phoneNumberId;
+    const resolvedWabaId = ids.wabaId;
+    if (ids.tokenInfo) {
+      console.log(
+        `[WhatsappOnboardingService] Token type=${ids.tokenInfo.type || 'unknown'} expires=${
+          ids.tokenInfo.expiresAt ? ids.tokenInfo.expiresAt.toISOString() : 'never'
+        }`
       );
     }
+
+    await assertNumberNotOwnedByAnotherTenant(userId, resolvedPhoneNumberId);
 
     // 3. Fetch phone number details from Meta
     const phoneDetails = await fetchPhoneNumberDetails(resolvedPhoneNumberId, resolvedToken);
@@ -361,6 +560,23 @@ export class WhatsappOnboardingService {
     if (resolvedWabaId) {
       const wabaDetails = await fetchWabaDetails(resolvedWabaId, resolvedToken);
       businessName = wabaDetails.name;
+    }
+
+    // 4b. Tech Provider steps: webhook subscription + (new numbers) Cloud API registration
+    const pin = options.pin && /^\d{6}$/.test(options.pin) ? options.pin : undefined;
+    const warnings = await completeTechProviderSetup({
+      accessToken: resolvedToken,
+      wabaId: resolvedWabaId,
+      phoneNumberId: resolvedPhoneNumberId,
+      platformType: phoneDetails.platformType,
+      onboardingType,
+      pin,
+    });
+    const expiresAt = ids.tokenInfo?.expiresAt;
+    if (expiresAt && expiresAt.getTime() - Date.now() < 7 * 24 * 60 * 60 * 1000) {
+      warnings.push(
+        `The access token Meta issued expires on ${expiresAt.toUTCString()}. Reconnect before then, or use a permanent System User token via manual setup.`
+      );
     }
 
     // 5. Encrypt access token before storage
@@ -384,7 +600,7 @@ export class WhatsappOnboardingService {
         displayPhone: phoneDetails.displayPhone,
         accessToken: encryptedToken,
         graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION || 'v25.0',
-        webhookVerifyToken: env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'mailflow_verify_token',
+        webhookVerifyToken: env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || null,
         status: 'CONNECTED',
         connectedAt: now,
         lastTestedAt: now,
@@ -406,9 +622,9 @@ export class WhatsappOnboardingService {
     });
 
     console.log(
-      `[WhatsappOnboardingService] Connection successful. Status: CONNECTED | User: ${userId}`
+      `[WhatsappOnboardingService] Connection successful. Status: CONNECTED | User: ${userId} | warnings=${warnings.length}`
     );
-    return buildSnapshot(wa, userId);
+    return { config: buildSnapshot(wa, userId), warnings };
   }
 
   /**
@@ -436,6 +652,8 @@ export class WhatsappOnboardingService {
     if (!accessToken?.trim()) throw new Error('Access token is required.');
     if (!phoneNumberId?.trim()) throw new Error('Phone Number ID is required.');
 
+    await assertNumberNotOwnedByAnotherTenant(userId, phoneNumberId.trim());
+
     // Validate token + phone ID against Meta before storing
     const phoneDetails = await fetchPhoneNumberDetails(phoneNumberId.trim(), accessToken.trim());
     console.log(
@@ -443,7 +661,8 @@ export class WhatsappOnboardingService {
     );
 
     let businessName: string | null = null;
-    const resolvedWabaId = wabaId?.trim() || env.WHATSAPP_BUSINESS_ACCOUNT_ID || null;
+    const resolvedWabaId =
+      wabaId?.trim() || (await debugAccessToken(accessToken.trim()))?.wabaIds?.[0] || null;
     if (resolvedWabaId) {
       try {
         const wabaDetails = await fetchWabaDetails(resolvedWabaId, accessToken.trim());
@@ -472,7 +691,7 @@ export class WhatsappOnboardingService {
         displayPhone: phoneDetails.displayPhone,
         accessToken: encryptedToken,
         graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION || 'v25.0',
-        webhookVerifyToken: env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'mailflow_verify_token',
+        webhookVerifyToken: env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || null,
         status: 'CONNECTED',
         connectedAt: now,
         lastTestedAt: now,
@@ -517,12 +736,7 @@ export class WhatsappOnboardingService {
     }
 
     // Decrypt access token for API call
-    let rawToken: string;
-    try {
-      rawToken = decrypt(wa.accessToken);
-    } catch {
-      rawToken = wa.accessToken;
-    }
+    const rawToken = decrypt(wa.accessToken);
 
     const phoneDetails = await fetchPhoneNumberDetails(wa.phoneNumberId, rawToken);
 
@@ -530,6 +744,13 @@ export class WhatsappOnboardingService {
     if (wa.businessAccountId) {
       const wabaDetails = await fetchWabaDetails(wa.businessAccountId, rawToken);
       businessName = wabaDetails.name ?? businessName;
+      // Idempotent: (re)subscribe this app to the WABA's webhooks.
+      const sub = await graphPost(`${wa.businessAccountId}/subscribed_apps`, rawToken);
+      if (!sub.ok) {
+        console.warn(
+          `[WhatsappOnboardingService] subscribed_apps on refresh failed: ${sub.message}`
+        );
+      }
     }
 
     const now = new Date();
@@ -580,7 +801,7 @@ export class WhatsappOnboardingService {
         appSecret: null,
         connectedAt: null,
         errorMessage: null,
-        webhookVerifyToken: env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || 'mailflow_verify_token',
+        webhookVerifyToken: env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || null,
       },
       update: {
         provider: 'MOCK',

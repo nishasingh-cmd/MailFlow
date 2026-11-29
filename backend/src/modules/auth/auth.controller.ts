@@ -6,11 +6,11 @@ import {
   refreshSchema,
   forgotPasswordSchema,
   resetPasswordSchema,
-  verifyEmailSchema,
   verifyCodeSchema,
   resendVerificationSchema,
 } from './auth.validation';
 import { AuthenticatedRequest } from '../../middleware/auth.middleware';
+import { firstZodMessage } from '../../utils/zod-error';
 
 export class AuthController {
   static async register(req: Request, res: Response): Promise<void> {
@@ -25,7 +25,7 @@ export class AuthController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
       if (err.message === 'EMAIL_EXISTS') {
@@ -45,7 +45,7 @@ export class AuthController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
       if (err.message === 'INVALID_CREDENTIALS') {
@@ -74,7 +74,7 @@ export class AuthController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
       if (err.message === 'INVALID_REFRESH_TOKEN') {
@@ -104,7 +104,7 @@ export class AuthController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
       console.error('[auth.controller] Forgot password error:', err.message);
@@ -122,7 +122,7 @@ export class AuthController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
       if (err.message === 'TOKEN_EXPIRED') {
@@ -153,7 +153,7 @@ export class AuthController {
       };
       if (err.name === 'ZodError') {
         res.status(400).json({
-          error: err.errors?.[0]?.message ?? 'Invalid verification request',
+          error: firstZodMessage(err) ?? 'Invalid verification request',
           code: 'INVALID_REQUEST',
         });
         return;
@@ -209,10 +209,14 @@ export class AuthController {
         return;
       }
 
-      const token = (req.query.token as string) || req.body?.token;
-      const validated = verifyEmailSchema.parse({ token });
-      const result = await AuthService.verifyEmail(validated.token);
-      res.status(200).json(result);
+      // Token-only verification is disabled: verification emails only contain a 6-digit code,
+      // and accepting a bare code without the email allowed brute-forcing any pending account.
+      // Verification requires email + code (attempt-limited per account).
+      res.status(400).json({
+        error:
+          'Verification links are no longer supported. Please enter the 6-digit code from your email.',
+        code: 'CODE_REQUIRED',
+      });
     } catch (error: unknown) {
       const err = error as {
         name?: string;
@@ -221,7 +225,7 @@ export class AuthController {
         attemptsRemaining?: number;
       };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid verification request' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid verification request' });
         return;
       }
       if (err.message === 'TOO_MANY_ATTEMPTS') {
@@ -270,7 +274,7 @@ export class AuthController {
     } catch (error: unknown) {
       const err = error as { name?: string; message?: string; errors?: { message?: string }[] };
       if (err.name === 'ZodError') {
-        res.status(400).json({ error: err.errors?.[0]?.message ?? 'Invalid request data' });
+        res.status(400).json({ error: firstZodMessage(err) ?? 'Invalid request data' });
         return;
       }
       console.error('[auth.controller] Resend verification error:', error);

@@ -1,8 +1,32 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../config/db';
 import { decrypt } from '../../utils/crypto';
-import { env } from '../../config/env';
+import { env, isMockWhatsappEnabled } from '../../config/env';
 
-const prisma = new PrismaClient();
+/** Send failure; `retriable` = transient (worker retries automatically with backoff). */
+export class WhatsappSendError extends Error {
+  constructor(
+    message: string,
+    public retriable: boolean
+  ) {
+    super(message);
+    this.name = 'WhatsappSendError';
+  }
+}
+
+/** Transient Meta failures: 5xx, throttling, temporary service errors. */
+export function isRetriableMetaError(httpStatus: number, code?: number): boolean {
+  if (httpStatus >= 500) return true;
+  return code !== undefined && [1, 2, 4, 80007, 130429, 131000, 131016].includes(code);
+}
+
+export class WhatsappNotConnectedError extends Error {
+  constructor() {
+    super(
+      'WhatsApp Business is not connected for this account. Connect WhatsApp in Settings before sending.'
+    );
+    this.name = 'WhatsappNotConnectedError';
+  }
+}
 
 export interface WhatsappSendOptions {
   phone: string;
@@ -115,6 +139,7 @@ interface TemplateMeta {
   bodyText?: string;
 }
 
+// Keyed by `${wabaId}:${templateName}` — templates belong to a WABA, never shared across tenants.
 const templateMetaCache: Map<string, TemplateMeta> = new Map();
 
 export class MetaWhatsappProvider implements IWhatsappProvider {
@@ -134,7 +159,11 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
     this.phoneNumberId = config.phoneNumberId;
     this.accessToken = config.accessToken;
     this.graphApiVersion = config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION || 'v25.0';
-    this.wabaId = config.wabaId || env.WHATSAPP_BUSINESS_ACCOUNT_ID || '';
+    this.wabaId = config.wabaId || '';
+  }
+
+  private cacheKey(templateName: string): string {
+    return `${this.wabaId || this.phoneNumberId}:${templateName}`;
   }
 
   private formatPhoneNumber(rawPhone: string): string {
@@ -151,7 +180,7 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
   }
 
   private async resolveTemplateMeta(templateName: string): Promise<TemplateMeta> {
-    const cached = templateMetaCache.get(templateName);
+    const cached = templateMetaCache.get(this.cacheKey(templateName));
     if (cached) {
       console.log(
         `[Meta API] Template meta (cache hit): "${templateName}" -> lang="${cached.language}", paramCount=${cached.paramCount}`
@@ -175,7 +204,7 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
       const resData = (await response.json()) as MetaTemplateListResponse;
 
       console.log(
-        `[Meta API] Templates API response for "${templateName}": ${JSON.stringify(resData)}`
+        `[Meta API] Templates API lookup for "${templateName}": ${resData.data?.length ?? 0} match(es)${resData.error ? ` (error ${resData.error.code})` : ''}`
       );
 
       if (resData.data && resData.data.length > 0) {
@@ -202,7 +231,7 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
             `[Meta API] Resolved template "${templateName}" -> lang: "${match.language}", status: "${match.status}", paramCount: ${paramCount}`
           );
           const metaInfo = { language: match.language, paramCount, bodyText };
-          templateMetaCache.set(templateName, metaInfo);
+          templateMetaCache.set(this.cacheKey(templateName), metaInfo);
           return metaInfo;
         }
       }
@@ -224,7 +253,6 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
     const postPayload = async (payload: object) => {
       const bodyStr = JSON.stringify(payload);
       console.log(`[Meta API] POST ${url}`);
-      console.log(`[Meta API] Request payload: ${bodyStr}`);
 
       const response = await fetch(url, {
         method: 'POST',
@@ -235,7 +263,9 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
         body: bodyStr,
       });
       const resData = (await response.json()) as MetaApiSendResponse;
-      console.log(`[Meta API] Response HTTP ${response.status}: ${JSON.stringify(resData)}`);
+      console.log(
+        `[Meta API] Response HTTP ${response.status}${resData.messages?.[0]?.id ? ` | wamid=${resData.messages[0].id}` : ''}${resData.error ? ` | error=${resData.error.code}` : ''}`
+      );
       return { response, resData };
     };
 
@@ -313,9 +343,9 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
     const activePayload = opts.useTemplate ? templatePayload : textPayload;
 
     console.log(
-      `[Meta API] Dispatching | Recipient: "+${formattedPhone}" | Type: ${activePayload.type}` +
+      `[Meta API] Dispatching | Recipient: "+***${formattedPhone.slice(-4)}" | Type: ${activePayload.type}` +
         (opts.useTemplate
-          ? ` | Template: "${opts.templateName}" | Lang: "${templateLang}" | Params: ${JSON.stringify(opts.templateParams)}`
+          ? ` | Template: "${opts.templateName}" | Lang: "${templateLang}" | Params: ${opts.templateParams?.length ?? 0}`
           : '')
     );
 
@@ -337,7 +367,7 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
             'Meta Access Token has expired or is invalid. Please regenerate a new token in the Meta Developer Dashboard and update Settings.';
         } else if (errCode === 130001 || errCode === 132000) {
           // Clear cache so next attempt re-fetches metadata from Meta
-          if (opts.templateName) templateMetaCache.delete(opts.templateName);
+          if (opts.templateName) templateMetaCache.delete(this.cacheKey(opts.templateName));
           if (errCode === 132000) {
             errMsg = `(#132000) Parameter mismatch for template "${opts.templateName}". Cache cleared — please retry to sync with Meta template structure.`;
           } else {
@@ -358,7 +388,17 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
           errMsg = metaErr.error_user_msg;
         }
 
-        throw new Error(errMsg);
+        if (errCode === 190) {
+          // Surface the broken connection in the UI so the user reconnects.
+          await prisma.whatsappConfig
+            .updateMany({
+              where: { userId: opts.userId, phoneNumberId: this.phoneNumberId },
+              data: { status: 'FAILED', errorMessage: errMsg, lastTestedAt: new Date() },
+            })
+            .catch(() => {});
+        }
+
+        throw new WhatsappSendError(errMsg, isRetriableMetaError(response.status, errCode));
       }
 
       const metaMessageId = resData?.messages?.[0]?.id || `wamid_${Date.now()}`;
@@ -371,8 +411,14 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
         finalMessage,
       };
     } catch (error: unknown) {
-      if (error instanceof Error) throw error;
-      throw new Error('Network error or timeout while connecting to Meta WhatsApp Cloud API.');
+      if (error instanceof WhatsappSendError) throw error;
+      // fetch() network failures / timeouts are transient.
+      throw new WhatsappSendError(
+        `Network error or timeout while connecting to Meta WhatsApp Cloud API${
+          error instanceof Error ? `: ${error.message}` : ''
+        }`,
+        true
+      );
     }
   }
 
@@ -437,50 +483,51 @@ export class MetaWhatsappProvider implements IWhatsappProvider {
  * Passes wabaId so the provider can auto-fetch template language codes.
  */
 export class WhatsappProviderFactory {
+  /** True when this user's own Meta connection is usable (no platform-credential fallback). */
+  static async isConnected(userId: string): Promise<boolean> {
+    const config = await prisma.whatsappConfig.findUnique({ where: { userId } });
+    return Boolean(
+      config &&
+      config.provider === 'META_CLOUD' &&
+      config.status !== 'DISCONNECTED' &&
+      config.phoneNumberId &&
+      config.accessToken
+    );
+  }
+
+  /**
+   * Returns the user's own Meta Cloud provider. Never falls back to platform/env credentials
+   * (tenant isolation). The simulated provider is used only when WHATSAPP_PROVIDER=MOCK is set
+   * explicitly outside production; otherwise an unconnected account gets a clear error.
+   */
   static async getProviderForUser(userId: string): Promise<IWhatsappProvider> {
-    try {
-      const config = await prisma.whatsappConfig.findUnique({ where: { userId } });
+    const config = await prisma.whatsappConfig.findUnique({ where: { userId } });
 
-      if (
-        config &&
-        config.provider === 'META_CLOUD' &&
-        config.phoneNumberId &&
-        config.accessToken
-      ) {
-        let decryptedToken = '';
-        try {
-          decryptedToken = decrypt(config.accessToken);
-        } catch {
-          decryptedToken = config.accessToken;
-        }
-
-        if (decryptedToken.trim()) {
-          return new MetaWhatsappProvider({
-            phoneNumberId: config.phoneNumberId,
-            accessToken: decryptedToken.trim(),
-            graphApiVersion: config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION,
-            wabaId: config.businessAccountId || env.WHATSAPP_BUSINESS_ACCOUNT_ID,
-          });
-        }
-      }
-
-      // Fallback to environment variables if Meta Cloud is enabled in env
-      if (
-        (env.WHATSAPP_PROVIDER === 'META_CLOUD' || !config) &&
-        env.WHATSAPP_PHONE_NUMBER_ID &&
-        env.WHATSAPP_ACCESS_TOKEN
-      ) {
+    if (
+      config &&
+      config.provider === 'META_CLOUD' &&
+      config.status !== 'DISCONNECTED' &&
+      config.phoneNumberId &&
+      config.accessToken
+    ) {
+      const decryptedToken = decrypt(config.accessToken).trim();
+      if (decryptedToken) {
         return new MetaWhatsappProvider({
-          phoneNumberId: env.WHATSAPP_PHONE_NUMBER_ID,
-          accessToken: env.WHATSAPP_ACCESS_TOKEN,
-          graphApiVersion: env.WHATSAPP_GRAPH_API_VERSION,
-          wabaId: env.WHATSAPP_BUSINESS_ACCOUNT_ID,
+          phoneNumberId: config.phoneNumberId,
+          accessToken: decryptedToken,
+          graphApiVersion: config.graphApiVersion || env.WHATSAPP_GRAPH_API_VERSION,
+          wabaId: config.businessAccountId,
         });
       }
-    } catch (err) {
-      console.warn('[WhatsappProviderFactory] Error loading user provider config:', err);
     }
 
-    return new MockWhatsappProvider();
+    if (isMockWhatsappEnabled()) {
+      console.warn(
+        `[WhatsappProviderFactory] WHATSAPP_PROVIDER=MOCK — simulating send for user ${userId} (no real message).`
+      );
+      return new MockWhatsappProvider();
+    }
+
+    throw new WhatsappNotConnectedError();
   }
 }

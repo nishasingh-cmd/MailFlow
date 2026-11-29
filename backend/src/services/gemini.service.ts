@@ -1,4 +1,5 @@
 import { env } from '../config/env';
+import { safeFetch } from '../utils/safe-fetch';
 
 export interface ResearchSourceItem {
   name: string;
@@ -122,7 +123,7 @@ export async function scrapeWebsite(url: string): Promise<ScrapedWebsiteData | n
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 7000);
 
-    const res = await fetch(targetUrl, {
+    const res = await safeFetch(targetUrl, {
       signal: controller.signal,
       headers: {
         'User-Agent':
@@ -288,7 +289,7 @@ export async function resolveCompanyWebsite(
       try {
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), 3000);
-        const res = await fetch(cand, {
+        const res = await safeFetch(cand, {
           method: 'GET',
           signal: controller.signal,
           headers: {
@@ -710,7 +711,7 @@ async function callGemini(
   scrapedData: ScrapedWebsiteData | null,
   apiKey: string
 ): Promise<CompanyIntelligence> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${apiKey}`;
   const prompt = buildResearchPrompt(ctx, websiteUrl, scrapedData);
 
   const controller = new AbortController();
