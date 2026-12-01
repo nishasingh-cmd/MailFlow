@@ -9,6 +9,7 @@
     "shared"
   ],
   "scripts": {
+    "db:start": "node scripts/db-start.mjs",
     "dev:frontend": "npm run dev --workspace=frontend",
     "restart:frontend": "powershell -ExecutionPolicy Bypass -Command \"$p = Get-NetTCPConnection -LocalPort 5173 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -First 1; if ($p) { Stop-Process -Id $p -Force; Start-Sleep -Milliseconds 500 }; npm run dev --workspace=frontend\"",
     "dev:backend": "npm run dev --workspace=backend",

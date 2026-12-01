@@ -235,6 +235,13 @@ export function useMetaEmbeddedSignup(
               if (data?.type === 'WA_EMBEDDED_SIGNUP') {
                 const info = data.data || data.event_data;
                 const event = String(data.event || '');
+                // Diagnostic log: event name, step and error code only — never IDs or tokens.
+                console.info('[Meta Embedded Signup] session event', {
+                  flow: onboardingType,
+                  event: event || '(none)',
+                  ...(info?.current_step ? { step: String(info.current_step) } : {}),
+                  ...(info?.error_code ? { errorCode: String(info.error_code) } : {}),
+                });
                 if (event === 'CANCEL') {
                   sessionProblem = info?.current_step
                     ? `Signup was closed at step "${info.current_step}". Please try again.`
@@ -311,13 +318,16 @@ export function useMetaEmbeddedSignup(
                 config_id: configId,
                 response_type: 'code',
                 override_default_response_type: true,
-                extras: {
-                  version: 'v4',
-                  sessionInfoVersion: '3',
-                  ...(onboardingType === 'active' && {
-                    featureType: 'whatsapp_business_app_onboarding',
-                  }),
-                },
+                extras:
+                  onboardingType === 'active'
+                    ? // Existing WhatsApp Business App number (Coexistence): Embedded Signup v5,
+                      // where WhatsApp Business app onboarding is on by default (no featureType).
+                      { version: 'v5' }
+                    : // New number: unchanged.
+                      {
+                        version: 'v4',
+                        sessionInfoVersion: '3',
+                      },
               }
             );
           });
